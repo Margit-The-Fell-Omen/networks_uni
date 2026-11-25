@@ -1,6 +1,6 @@
 //
 // Created by Михаил on 29.09.2026.
-//
+
 
 #pragma once
 #include <cstdint>

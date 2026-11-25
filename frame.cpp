@@ -253,6 +253,30 @@ namespace frame {
         return NOT_FOUND;
     }
 
+    // Конец кадра — 10 зарезервированных нулей. Возвращает позицию сразу за ними.
+    // Нули могут начаться раньше (например, с FCS = 0), поэтому берём конец всей
+    // нулевой последовательности: кадр заканчивается там, где она закончилась.
+    // Если буфер оборвался ровно на 10 нулях — ждём ещё байт: последовательность
+    // может продолжиться, и тогда кадр ещё не дослан.
+    static long findFrameEnd(const vector<uint8_t> &buf, size_t from, bool isFinal) {
+        for (size_t i = from; i + RESERVED_LEN <= buf.size(); i++) {
+            if (buf[i] != 0)
+                continue;
+
+            size_t j = i;
+            while (j < buf.size() && buf[j] == 0)
+                j++;
+
+            if (j - i < RESERVED_LEN)
+                continue;
+            if (j == buf.size() && !isFinal && j - i == RESERVED_LEN)
+                return -1;
+
+            return (long)j;
+        }
+        return -1;
+    }
+
     vector<Frame> Receiver::feed(const uint8_t *p, size_t n) {
         m_buf.insert(m_buf.end(), p, p + n);
         m_lastByte = std::chrono::steady_clock::now();
