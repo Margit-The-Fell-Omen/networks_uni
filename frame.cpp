@@ -258,7 +258,7 @@ namespace frame {
     // нулевой последовательности: кадр заканчивается там, где она закончилась.
     // Если буфер оборвался ровно на 10 нулях — ждём ещё байт: последовательность
     // может продолжиться, и тогда кадр ещё не дослан.
-    static long findFrameEnd(const vector<uint8_t> &buf, size_t from, bool isFinal) {
+    static long findFrameEnd(const vector<uint8_t> &buf, size_t from) {
         for (size_t i = from; i + RESERVED_LEN <= buf.size(); i++) {
             if (buf[i] != 0)
                 continue;
@@ -269,7 +269,7 @@ namespace frame {
 
             if (j - i < RESERVED_LEN)
                 continue;
-            if (j == buf.size() && !isFinal && j - i == RESERVED_LEN)
+            if (j == buf.size() && j - i == RESERVED_LEN)
                 return -1;
 
             return (long)j;
@@ -281,7 +281,7 @@ namespace frame {
         m_buf.insert(m_buf.end(), p, p + n);
         m_lastByte = std::chrono::steady_clock::now();
         vector<Frame> out;
-        process(out, false);
+        process(out);
         return out;
     }
 
