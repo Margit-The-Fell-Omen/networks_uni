@@ -1,3 +1,359 @@
 //
 // Created by Михаил on 02.12.2026.
 //
+
+#include "tcp.h"
+
+#include <algorithm>
+#include <iomanip>
+#include <sstream>
+
+namespace tcp {
+    const wchar_t *stateName(State s) {
+        switch (s){
+            case State::Closed:      return L"CLOSED";
+            case State::Listen:      return L"LISTEN";
+            case State::SynSent:     return L"SYN_SENT";
+            case State::SynRcvd:     return L"SYN_RCVD";
+            case State::Established: return L"ESTABLISHED";
+            case State::FinWait1:    return L"FIN_WAIT_1";
+            case State::FinWait2:    return L"FIN_WAIT_2";
+            case State::CloseWait:   return L"CLOSE_WAIT";
+            case State::LastAck:     return L"LAST_ACK";
+            case State::TimeWait:    return L"TIME_WAIT";
+        }
+        return L"";
+    }
+
+    Connection::Connection() :m_rng(static_cast<unsigned>(std::random_device{}()) ^
+        static_cast<unsigned>(std::chrono::steady_clock::now().time_since_epoch().count())) {
+    }
+
+    void Connection::setState(State s) {
+        if (m_state == s)
+            return;
+        m_state = s;
+        if (onState)
+            onState(s);
+    }
+
+    void Connection::reset() {
+        m_txBuf.clear();
+        m_rxBuf.clear();
+        m_inFlight = false;
+        m_retries = 0;
+        m_dupAcks = 0;
+        m_closeRequested = false;
+        m_finSent =false;
+        m_peerFinReceived = false;
+
+        const uint8_t isn = static_cast<uint8_t>(std::uniform_int_distribution<int>(0,255)(m_rng));
+        m_sndUna = m_sndNxt = isn;
+        m_rcvNxt = 0;
+    }
+
+    void Connection::armTimer() {
+        m_deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(RTO_MS);
+    }
+
+    void Connection::transmit(const Segment &s) {
+        if (onLog)
+            onLog(s,true);
+        if (onOutgoing)
+            onOutgoing(s);
+    }
+
+    void Connection::emitTracked(Segment s) {
+        m_lastSent = s;
+        m_inFlight = true;
+        m_retries = 0;
+        m_dupAcks = 0;
+        armTimer();
+        transmit(s);
+    }
+
+    void Connection::sendAck() {
+        Segment a;
+        a.flags = ACK;
+        a.sn = m_sndNxt;
+        a.an = m_rcvNxt;
+        transmit(a);
+    }
+
+    void Connection::retransmit() {
+        if (!m_inFlight)
+            return;
+        if (m_lastSent.flags & ACK)
+            m_lastSent.an = m_rcvNxt ;
+        armTimer();
+        transmit(m_lastSent);
+    }
+
+    void Connection::enterTimeWait() {
+        m_twDeadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(2 * RTO_MS);
+        setState(State::TimeWait);
+    }
+
+    void Connection::listen() {
+        reset();
+        setState(State::Listen);
+    }
+
+    void Connection::connect() {
+        reset();
+        setState(State::SynSent);
+
+        Segment syn;
+        syn.flags = SYN;
+        syn.sn = m_sndNxt;
+        m_sndNxt = static_cast<uint8_t>(m_sndNxt + 1);
+        emitTracked(syn);
+    }
+
+    void Connection::send(const uint8_t *p, size_t n) {
+        if (m_state != State::SynSent && m_state != State::SynRcvd &&  m_state != State::Established && m_state != State::CloseWait) {
+            return;
+        }
+        if (m_closeRequested)
+            return;
+
+        m_txBuf.insert(m_txBuf.end(), p, p + n);
+        pump();
+    }
+
+    void Connection::close() {
+        if (m_state == State::Closed || m_state == State::Listen) {
+            m_inFlight = false;
+            setState(State::Closed);
+            return;
+        }
+
+        m_closeRequested = true;
+        pump();
+    }
+
+    void Connection::pump() {
+        if (m_inFlight)
+            return;
+        if (m_state != State::Established && m_state != State::CloseWait)
+            return;
+
+        if (!m_txBuf.empty()) {
+            const size_t n = std::min(MSS, m_txBuf.size());
+            Segment d;
+            d.flags = ACK;
+            d.sn = m_sndNxt;
+            d.an = m_rcvNxt;
+            d.data.assign(m_txBuf.begin(), m_txBuf.begin() + static_cast<std::ptrdiff_t>(n));
+            m_txBuf.erase(m_txBuf.begin(), m_txBuf.begin() + static_cast<std::ptrdiff_t>(n));
+            m_sndNxt = static_cast<uint8_t>(m_sndNxt+n);
+            emitTracked(d);
+            return;
+        }
+
+        if (m_closeRequested && !m_finSent) {
+            Segment f;
+            f.flags = FIN | ACK;
+            f.sn = m_sndNxt;
+            f.an = m_rcvNxt;
+            m_sndNxt = static_cast<uint8_t>(m_sndNxt + 1);
+            m_finSent = true;
+            setState(m_state == State::Established ? State::FinWait1 : State::LastAck);
+            emitTracked(f);
+        }
+    }
+
+    void Connection::onSegment(const Segment &s) {
+        if (onLog)
+            onLog(s,false);
+        switch (m_state) {
+            case State::Closed:
+                return;
+
+            case State::Listen:
+                if ((s.flags & SYN) && !(s.flags & ACK)) {
+                    m_rcvNxt = static_cast<uint8_t>(s.sn + 1);
+                    Segment r;
+                    r.flags = SYN | ACK;
+                    r.sn = m_sndNxt;
+                    r.an = m_rcvNxt;
+                    m_sndNxt = static_cast<uint8_t>(m_sndNxt + 1);
+                    setState(State::SynRcvd);
+                    emitTracked(r);
+                }
+                return;
+
+            case State::SynSent:
+            if ((s.flags & SYN) && (s.flags & ACK) && s.an == m_sndNxt)
+            {
+                m_sndUna = s.an;
+                m_inFlight = false;
+                m_rcvNxt = static_cast<uint8_t>(s.sn + 1);
+                setState(State::Established);
+                sendAck();
+                pump();
+            }
+            return;
+
+        case State::SynRcvd:
+            if ((s.flags & SYN) && !(s.flags & ACK))
+            {
+                retransmit();
+                return;
+            }
+            break;
+
+        default:
+            if (s.flags & SYN)
+            {
+                if (s.flags & ACK)
+                    sendAck();
+                return;
+            }
+            break;
+        }
+
+        if (s.flags & ACK)
+            handleAck(s);
+
+        if (m_state == State::Closed || m_state == State::SynRcvd)
+            return;
+
+        handleData(s);
+        pump();
+    }
+
+    void Connection::handleAck(const Segment &s)
+    {
+        if (!m_inFlight)
+            return;
+
+        const uint8_t outstanding = static_cast<uint8_t>(m_sndNxt - m_sndUna);
+        const uint8_t acked = static_cast<uint8_t>(s.an - m_sndUna);
+
+        if (acked > 0 && acked <= outstanding)
+        {
+            m_sndUna = s.an;
+            m_dupAcks = 0;
+            m_retries = 0;
+            if (m_sndUna == m_sndNxt)
+            {
+                m_inFlight = false;
+                onAllAcked();
+            }
+        }
+        else if (acked == 0 && s.data.empty() && !(s.flags & (SYN | FIN)))
+        {
+            if (++m_dupAcks >= DUP_ACK_LIMIT)
+            {
+                m_dupAcks = 0;
+                retransmit();
+            }
+        }
+    }
+
+    void Connection::onAllAcked()
+    {
+        switch (m_state)
+        {
+        case State::SynRcvd:
+            setState(State::Established);
+            break;
+        case State::FinWait1:
+            if (m_peerFinReceived)
+                enterTimeWait();
+            else
+                setState(State::FinWait2);
+            break;
+        case State::LastAck:
+            setState(State::Closed);
+            break;
+        default:
+            break;
+        }
+    }
+
+    void Connection::handleData(const Segment &s)
+    {
+        const bool hasFin = (s.flags & FIN) != 0;
+        if (s.data.empty() && !hasFin)
+            return;
+
+        if (m_peerFinReceived || s.sn != m_rcvNxt)
+        {
+            sendAck();
+            if (m_state == State::TimeWait)
+                enterTimeWait();
+            return;
+        }
+
+        if (!s.data.empty())
+        {
+            m_rxBuf.insert(m_rxBuf.end(), s.data.begin(), s.data.end());
+            m_rcvNxt = static_cast<uint8_t>(m_rcvNxt + s.data.size());
+            if (onDeliver)
+                onDeliver(s.data.data(), s.data.size());
+        }
+        if (hasFin)
+            m_rcvNxt = static_cast<uint8_t>(m_rcvNxt + 1);
+
+        sendAck();
+
+        if (hasFin)
+        {
+            m_peerFinReceived = true;
+            switch (m_state)
+            {
+            case State::Established: setState(State::CloseWait); break;
+            case State::FinWait2:    enterTimeWait();            break;
+            default: break;
+            }
+        }
+    }
+
+    void Connection::tick()
+    {
+        const auto now = std::chrono::steady_clock::now();
+
+        if (m_state == State::TimeWait && now >= m_twDeadline)
+        {
+            setState(State::Closed);
+            return;
+        }
+
+        if (m_inFlight && now >= m_deadline)
+        {
+            if (++m_retries > MAX_RETRIES)
+            {
+                m_inFlight = false;
+                setState(State::Closed);
+                return;
+            }
+            m_dupAcks = 0;
+            retransmit();
+        }
+    }
+
+    std::wstring format(const Segment &s)
+    {
+        std::wostringstream o;
+        bool first = true;
+        auto flag = [&](uint8_t bit, const wchar_t *name) {
+            if (!(s.flags & bit))
+                return;
+            if (!first)
+                o << L',';
+            o << name << L"=1";
+            first = false;
+        };
+        flag(SYN, L"SYN");
+        flag(ACK, L"ACK");
+        flag(FIN, L"FIN");
+        if (!first)
+            o << L',';
+        o << std::uppercase << std::hex << std::setfill(L'0')
+          << L"SN=" << std::setw(2) << static_cast<int>(s.sn)
+          << L",AN=" << std::setw(2) << static_cast<int>(s.an);
+        return o.str();
+    }
+}
