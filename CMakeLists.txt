@@ -16,6 +16,8 @@ add_executable(serial_chat WIN32
         resources.rc
         tcp.cpp
         tcp.h
+        link_emu.cpp
+        link_emu.h
 )
 
 if(MSVC)
