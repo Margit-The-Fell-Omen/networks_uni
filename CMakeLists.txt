@@ -14,6 +14,8 @@ add_executable(serial_chat WIN32
         channel.cpp
         channel.h
         resources.rc
+        tcp.cpp
+        tcp.h
 )
 
 if(MSVC)
