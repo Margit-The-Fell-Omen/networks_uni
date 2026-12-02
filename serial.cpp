@@ -40,12 +40,16 @@ bool SerialPort::open(const std::wstring &port, DWORD baud)
     // overlapped, чтобы запись не ждала, пока висит ReadFile в потоке приёма
     m_h = CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE, 0,
                       nullptr, OPEN_EXISTING, FILE_FLAG_OVERLAPPED, nullptr);
-    if (m_h == INVALID_HANDLE_VALUE)
+    if (m_h == INVALID_HANDLE_VALUE) {
+        m_lastError = L"Не удалось открыть " + port + L" (код " +
+            std::to_wstring(GetLastError()) + L")";
         return false;
+    }
 
     DCB dcb = {};
     dcb.DCBlength = sizeof(dcb);
     if (!GetCommState(m_h, &dcb)) {
+        m_lastError = L"Не удалось прочитать параметры порта";
         close();
         return false;
     }
@@ -64,6 +68,7 @@ bool SerialPort::open(const std::wstring &port, DWORD baud)
     dcb.fAbortOnError = FALSE;
 
     if (!SetCommState(m_h, &dcb)) {
+        m_lastError = L"Не удалось установить параметры порта";
         close();
         return false;
     }
@@ -80,6 +85,7 @@ bool SerialPort::open(const std::wstring &port, DWORD baud)
 
     PurgeComm(m_h, PURGE_RXCLEAR | PURGE_TXCLEAR | PURGE_RXABORT | PURGE_TXABORT);
 
+    m_lastError.clear();
     m_running = true;
     m_rx = std::thread(&SerialPort::rxLoop, this);
     return true;
@@ -113,10 +119,14 @@ bool SerialPort::sendBytes(const uint8_t *data, size_t n)
     BOOL ok = WriteFile(m_h, data, static_cast<DWORD>(n), &written, &ov);
     if (!ok && GetLastError() == ERROR_IO_PENDING)
         ok = GetOverlappedResult(m_h, &ov, &written, TRUE);
+    const DWORD err = GetLastError();
     CloseHandle(ov.hEvent);
 
-    if (!ok || written != static_cast<DWORD>(n))
+    if (!ok || written != static_cast<DWORD>(n)) {
+        m_lastError = L"Ошибка передачи данных (код " +
+            std::to_wstring(err) + L")";
         return false;
+    }
 
     m_tx.fetch_add(written);
     return true;

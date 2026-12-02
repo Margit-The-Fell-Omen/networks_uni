@@ -2,6 +2,7 @@
 #include <windows.h>
 #include <richedit.h>
 #include <algorithm>
+#include <cstddef>
 #include <deque>
 #include <string>
 #include <vector>
@@ -9,6 +10,13 @@
 #include "serial.h"
 #include "frame.h"
 #include "channel.h"
+#include "tcp.h"
+#include "link_emu.h"
+
+static_assert(tcp::MSS == frame::MAX_DATA_LEN,
+    "TCP segment size must match the frame data field");
+static_assert(tcp::SYN == 0x01 && tcp::ACK == 0x02 && tcp::FIN == 0x04,
+    "TCP flag bits must match the frame flag byte");
 
 namespace
 {
@@ -27,11 +35,14 @@ namespace
 
     SerialPort g_serial;
     channel::Session g_session;
+    tcp::Connection g_tcp;
+    linkemu::Emulator g_link;
 
     struct TxJob
     {
         std::vector<uint8_t> bytes;
         frame::FrameView view;
+        bool hasView = false;
         channel::Config config;
     };
 
@@ -46,8 +57,17 @@ namespace
     HWND g_comboBaud = nullptr;
     HWND g_checkErrors = nullptr;
     HWND g_checkMultiAccess = nullptr;
+    HWND g_checkTcp = nullptr;
+    HWND g_checkLink = nullptr;
+    HWND g_btnListen = nullptr;
+    HWND g_btnConnect = nullptr;
+    HWND g_btnClose = nullptr;
     bool g_errorsEnabled = true;        // состояние чекбокса «Эмуляция ошибок»
     bool g_multiAccessEnabled = true;   // состояние чекбокса «Эмуляция множественного доступа»
+    bool g_tcpEnabled = false;          // по умолчанию режим ЛР4
+    bool g_linkEnabled = true;          // эмуляция недетерминированности СПД (только в TCP)
+    bool g_errorsBeforeTcp = true;      // что восстановить при выключении TCP
+    bool g_multiBeforeTcp = true;
     HWND g_inputEdit = nullptr;
     HWND g_outputEdit = nullptr;
     HWND g_statusTx = nullptr;
@@ -57,10 +77,14 @@ namespace
     HWND g_statusCounters = nullptr;
     HWND g_statusHead = nullptr;
     HWND g_statusView = nullptr;
+    HWND g_statusTcpTitle = nullptr;
+    HWND g_statusTcpState = nullptr;
+    HWND g_statusTcpLog = nullptr;
 
     std::vector<std::wstring> g_ports;
     std::wstring g_currentPort;
     std::wstring g_pendingText;
+    std::vector<uint8_t> g_tcpRxPending;   // неполные UTF-8 последовательности из TCP-потока
     DWORD g_currentBaud = 9600;
 
     frame::Receiver g_receiver;
@@ -485,6 +509,69 @@ static std::wstring FromUtf8(const std::vector<uint8_t>& data)
     return text;
 }
 
+static int Utf8SequenceLength(uint8_t byte)
+{
+    if (byte < 0x80)
+        return 1;
+    if ((byte & 0xE0) == 0xC0)
+        return 2;
+    if ((byte & 0xF0) == 0xE0)
+        return 3;
+    if ((byte & 0xF8) == 0xF0)
+        return 4;
+    return 0;
+}
+
+// TCP — поток байтов, поэтому граница сегмента может попасть внутрь UTF-8.
+// Неполную последовательность держим до следующего сегмента.
+static void AppendTcpData(const uint8_t *data, size_t size)
+{
+    if (!g_outputEdit) {
+        g_tcpRxPending.clear();
+        return;
+    }
+    if (!data || size == 0)
+        return;
+
+    g_tcpRxPending.insert(g_tcpRxPending.end(), data, data + size);
+
+    size_t i = 0;
+    while (i < g_tcpRxPending.size()) {
+        const int need = Utf8SequenceLength(g_tcpRxPending[i]);
+        if (need <= 0) {
+            ++i;                       // одиночный мусорный байт
+            continue;
+        }
+        if (i + static_cast<size_t>(need) > g_tcpRxPending.size())
+            break;                     // ждём остаток последовательности
+
+        wchar_t chars[4] = {};
+        const int count = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS,
+            reinterpret_cast<const char*>(g_tcpRxPending.data() + i), need, chars, 4);
+        if (count <= 0) {
+            ++i;
+            continue;
+        }
+
+        for (int k = 0; k < count; ++k)
+            AppendOutputChar(chars[k]);
+        i += static_cast<size_t>(need);
+    }
+
+    if (i > 0)
+        g_tcpRxPending.erase(g_tcpRxPending.begin(), g_tcpRxPending.begin() + static_cast<std::ptrdiff_t>(i));
+}
+
+// Формат строки: SN=...,AN=...,SYN=...,ACK=...,FIN=...
+// Поля одного сегмента разделены запятыми, сегменты — пробелами.
+static void AppendTcpLog(const std::wstring& text)
+{
+    if (!g_statusTcpLog)
+        return;
+    const std::wstring line = text + L" ";
+    AppendToEdit(g_statusTcpLog, line.c_str());
+}
+
 static void AppendTxFrameView(HWND view, const frame::FrameView& fv, COLORREF color)
 {
     std::wstring text;
@@ -569,14 +656,71 @@ static void SendFrameData(const std::vector<uint8_t>& data)
                                                : viewClean;
         job.view = frame::makeView(view, viewClean, viewSent, viewS, err);
     }
+    job.hasView = true;
     job.config.enabled = g_multiAccessEnabled;
     // Порция зависит от скорости порта, чтобы окно не замирало на медленном канале.
     job.config.chunkBytes = std::max(1, std::min(16, static_cast<int>(g_currentBaud / 1000)));
     g_txQueue.push_back(std::move(job));
 }
 
+static void SendTcpSegment(const tcp::Segment& segment)
+{
+    if (!g_tcpEnabled || !g_serial.isOpen())
+        return;
+
+    frame::Frame f;
+    f.sn = segment.sn;
+    f.an = segment.an;
+    f.flags = segment.flags;
+    f.data = segment.data;
+    crc::setFCS(f);                                   // FCS по-прежнему только по данным
+
+    frame::Frame view = f;                            // в окно состояния — без добивки
+    if (f.data.size() < frame::MAX_DATA_LEN)
+        f.data.resize(frame::MAX_DATA_LEN, 0x00);     // добивка до фиксированного тела
+
+    frame::StuffResult stuffed = frame::stuff(frame::serializeBody(f));
+    frame::StuffResult viewStuffed = frame::stuff(frame::serializeBody(view));
+
+    TxJob job;
+    job.bytes = std::move(stuffed.bytes);
+    job.view = frame::makeView(view, viewStuffed);
+    job.hasView = true;
+    job.config.enabled = false;                       // при TCP эмуляция моноканала выключена
+    job.config.chunkBytes = std::max(1, std::min(16, static_cast<int>(g_currentBaud / 1000)));
+
+    if (g_linkEnabled) {
+        // Эмулятор хранит только байты, поэтому кадр показываем сразу,
+        // а не после задержки/потери.
+        g_pendingViews.push_back(std::move(job.view));
+        job.hasView = false;
+        g_link.push(std::move(job.bytes));
+    } else {
+        g_txQueue.push_back(std::move(job));
+    }
+}
+
+static void SendTcpLine(const std::wstring& line)
+{
+    std::wstring text = line + L"\r";
+    const int size = WideCharToMultiByte(CP_UTF8, 0, text.data(), static_cast<int>(text.size()),
+        nullptr, 0, nullptr, nullptr);
+    if (size <= 0)
+        return;
+
+    std::vector<uint8_t> bytes(static_cast<size_t>(size));
+    WideCharToMultiByte(CP_UTF8, 0, text.data(), static_cast<int>(text.size()),
+        reinterpret_cast<char*>(bytes.data()), size, nullptr, nullptr);
+    g_tcp.send(bytes.data(), bytes.size());
+}
+
 static void SendLine(const std::wstring& line)
 {
+    if (g_tcpEnabled) {
+        SendTcpLine(line);
+        return;
+    }
+
     std::wstring text = line + L"\r";
     std::vector<uint8_t> current;
 
@@ -597,10 +741,25 @@ static void SendLine(const std::wstring& line)
         SendFrameData(current);
 }
 
+static void UpdateTcpStateLabel()
+{
+    if (!g_statusTcpState)
+        return;
+
+    std::wstring text = L"TCP: ";
+    if (g_tcpEnabled)
+        text += tcp::stateName(g_tcp.state());
+    else
+        text += L"выключен";
+    SetLabel(g_statusTcpState, text);
+}
+
 static void RefreshStatus()
 {
     if (g_statusTx)
         SetLabel(g_statusTx, L"Передано байт: " + std::to_wstring(g_serial.transmitted()));
+
+    UpdateTcpStateLabel();
 
     if (g_statusState)
     {
@@ -677,13 +836,29 @@ static void StartNextFrame()
     g_busyWaits = 0;
     g_lastState = channel::State::Listening;
     g_lastEvent = L"Кадр подготовлен к передаче";
-    g_pendingViews.push_back(std::move(job.view));
+    if (job.hasView)
+        g_pendingViews.push_back(std::move(job.view));
 
     g_session.start(std::move(job.bytes), job.config);
 }
 
 static void EngineTick()
 {
+    if (g_tcpEnabled) {
+        g_tcp.tick();
+        if (g_linkEnabled) {
+            std::vector<uint8_t> bytes;
+            while (g_link.pop(bytes)) {
+                TxJob job;
+                job.bytes = std::move(bytes);
+                job.config.enabled = false;
+                job.config.chunkBytes = std::max(1, std::min(16,
+                    static_cast<int>(g_currentBaud / 1000)));
+                g_txQueue.push_back(std::move(job));
+            }
+        }
+    }
+
     bool justStarted = false;
 
     if (!g_session.running() && !g_txQueue.empty())
@@ -778,6 +953,39 @@ static LRESULT CALLBACK InputEditProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
     return CallWindowProcW(g_oldInputEditProc, hwnd, msg, wParam, lParam);
 }
 
+static void UpdateTcpControls()
+{
+    if (g_checkTcp)
+        SendMessageW(g_checkTcp, BM_SETCHECK, g_tcpEnabled ? BST_CHECKED : BST_UNCHECKED, 0);
+
+    if (g_checkErrors) {
+        SendMessageW(g_checkErrors, BM_SETCHECK, g_errorsEnabled ? BST_CHECKED : BST_UNCHECKED, 0);
+        EnableWindow(g_checkErrors, !g_tcpEnabled);
+    }
+    if (g_checkMultiAccess) {
+        SendMessageW(g_checkMultiAccess, BM_SETCHECK, g_multiAccessEnabled ? BST_CHECKED : BST_UNCHECKED, 0);
+        EnableWindow(g_checkMultiAccess, !g_tcpEnabled);
+    }
+    if (g_checkLink) {
+        SendMessageW(g_checkLink, BM_SETCHECK,
+            (g_tcpEnabled && g_linkEnabled) ? BST_CHECKED : BST_UNCHECKED, 0);
+        EnableWindow(g_checkLink, g_tcpEnabled);
+    }
+
+    const tcp::State state = g_tcp.state();
+    const bool canOpen = g_tcpEnabled && g_portSelected &&
+        (state == tcp::State::Closed || state == tcp::State::Listen);
+    const bool canClose = g_tcpEnabled && g_portSelected &&
+        state != tcp::State::Closed && state != tcp::State::Listen;
+
+    if (g_btnListen)
+        EnableWindow(g_btnListen, canOpen);
+    if (g_btnConnect)
+        EnableWindow(g_btnConnect, canOpen);
+    if (g_btnClose)
+        EnableWindow(g_btnClose, canClose);
+}
+
 static LRESULT CALLBACK ControlWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
 {
     switch (msg) {
@@ -817,6 +1025,32 @@ static LRESULT CALLBACK ControlWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
         SetFont(g_checkMultiAccess);
         SendMessageW(g_checkMultiAccess, BM_SETCHECK, BST_CHECKED, 0);
 
+        g_checkTcp = CreateWindowExW(0, L"BUTTON", L"Алгоритм TCP",
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX,
+            16, 212, 330, 22, hwnd, nullptr, nullptr, nullptr);
+        SetFont(g_checkTcp);
+
+        g_checkLink = CreateWindowExW(0, L"BUTTON", L"Эмуляция недетерминированности СПД",
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX,
+            16, 238, 330, 22, hwnd, nullptr, nullptr, nullptr);
+        SetFont(g_checkLink);
+
+        g_btnListen = CreateWindowExW(0, L"BUTTON", L"Слушать",
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
+            16, 266, 100, 26, hwnd, nullptr, nullptr, nullptr);
+        SetFont(g_btnListen);
+
+        g_btnConnect = CreateWindowExW(0, L"BUTTON", L"Соединить",
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
+            124, 266, 100, 26, hwnd, nullptr, nullptr, nullptr);
+        SetFont(g_btnConnect);
+
+        g_btnClose = CreateWindowExW(0, L"BUTTON", L"Закрыть",
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
+            232, 266, 120, 26, hwnd, nullptr, nullptr, nullptr);
+        SetFont(g_btnClose);
+
+        UpdateTcpControls();
         FillPortCombo();
         return 0;
     }
@@ -856,11 +1090,21 @@ static LRESULT CALLBACK ControlWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
                 g_receiver = frame::Receiver();
                 g_pendingText.clear();
                 g_txQueue.clear();
+                g_tcpRxPending.clear();
+                g_link.clear();
+                if (g_statusTcpLog)
+                    SetWindowTextW(g_statusTcpLog, L"");
+
+                g_tcp.abort();
+                if (g_tcpEnabled)
+                    g_tcp.listen();
+                g_link.config.enabled = g_tcpEnabled && g_linkEnabled;
 
                 // Номер порта и скорость выбираются один раз при инициализации.
                 EnableWindow(g_comboPort, FALSE);
                 EnableWindow(g_comboBaud, FALSE);
                 g_portSelected = true;
+                UpdateTcpControls();
                 UpdateCloseButtons();
                 RefreshStatus();
             }
@@ -874,6 +1118,72 @@ static LRESULT CALLBACK ControlWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
 
         if (ctl == g_checkMultiAccess && code == BN_CLICKED) {
             g_multiAccessEnabled = SendMessageW(g_checkMultiAccess, BM_GETCHECK, 0, 0) == BST_CHECKED;
+            RefreshStatus();
+            return 0;
+        }
+
+        if (ctl == g_checkTcp && code == BN_CLICKED) {
+            const bool enabled = SendMessageW(g_checkTcp, BM_GETCHECK, 0, 0) == BST_CHECKED;
+            if (enabled && !g_tcpEnabled) {
+                g_errorsBeforeTcp = g_errorsEnabled;
+                g_multiBeforeTcp = g_multiAccessEnabled;
+                g_errorsEnabled = false;
+                g_multiAccessEnabled = false;
+                g_tcpEnabled = true;
+                g_link.config.enabled = g_linkEnabled;
+                if (g_statusTcpLog)
+                    SetWindowTextW(g_statusTcpLog, L"");
+                if (g_portSelected)
+                    g_tcp.listen();
+            }
+            else if (!enabled && g_tcpEnabled) {
+                g_tcpEnabled = false;
+                g_tcp.abort();
+                g_tcpRxPending.clear();
+                g_link.clear();
+                g_link.config.enabled = false;
+                g_txQueue.clear();
+                if (g_session.running())
+                    g_session.cancel();
+                g_errorsEnabled = g_errorsBeforeTcp;
+                g_multiAccessEnabled = g_multiBeforeTcp;
+            }
+            UpdateTcpControls();
+            RefreshStatus();
+            return 0;
+        }
+
+        if (ctl == g_checkLink && code == BN_CLICKED) {
+            g_linkEnabled = SendMessageW(g_checkLink, BM_GETCHECK, 0, 0) == BST_CHECKED;
+            g_link.config.enabled = g_tcpEnabled && g_linkEnabled;
+            if (!g_linkEnabled)
+                g_link.clear();
+            UpdateTcpControls();
+            RefreshStatus();
+            return 0;
+        }
+
+        if (ctl == g_btnListen && code == BN_CLICKED) {
+            if (g_statusTcpLog)
+                SetWindowTextW(g_statusTcpLog, L"");
+            g_tcp.listen();
+            UpdateTcpControls();
+            RefreshStatus();
+            return 0;
+        }
+
+        if (ctl == g_btnConnect && code == BN_CLICKED) {
+            if (g_statusTcpLog)
+                SetWindowTextW(g_statusTcpLog, L"");
+            g_tcp.connect();
+            UpdateTcpControls();
+            RefreshStatus();
+            return 0;
+        }
+
+        if (ctl == g_btnClose && code == BN_CLICKED) {
+            g_tcp.close();
+            UpdateTcpControls();
             RefreshStatus();
             return 0;
         }
@@ -894,6 +1204,11 @@ static LRESULT CALLBACK ControlWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
             g_comboBaud = nullptr;
             g_checkErrors = nullptr;
             g_checkMultiAccess = nullptr;
+            g_checkTcp = nullptr;
+            g_checkLink = nullptr;
+            g_btnListen = nullptr;
+            g_btnConnect = nullptr;
+            g_btnClose = nullptr;
         }
         UpdateCloseButtons();
         CheckAllWindowsClosed();
@@ -977,9 +1292,19 @@ static void HandleReceivedFrames(std::vector<frame::Frame> &frames)
                 frame::makeView(frames[i], fixS, raw, rawS, err), kRxColor);
         }
 
-        std::wstring text = FromUtf8(frames[i].data);
-        for (size_t k = 0; k < text.size(); ++k)
-            AppendOutputChar(text[k]);
+        if (g_tcpEnabled) {
+            tcp::Segment segment;
+            segment.sn = frames[i].sn;
+            segment.an = frames[i].an;
+            segment.flags = frames[i].flags;
+            segment.data = frames[i].data;
+            g_tcp.onSegment(segment);
+        }
+        else {
+            std::wstring text = FromUtf8(frames[i].data);
+            for (size_t k = 0; k < text.size(); ++k)
+                AppendOutputChar(text[k]);
+        }
     }
 }
 
@@ -1047,6 +1372,8 @@ static LRESULT CALLBACK StatusWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
         GetClientRect(hwnd, &rc);
 
         g_statusTx = CreateLabel(hwnd, L"Передано байт: 0", 16, 4, 300, 18);
+        g_statusTcpState = CreateLabel(hwnd, L"TCP: выключен", 310, 4,
+            std::max<LONG>(90, rc.right - 326), 18);
 
         g_statusStarsTitle = CreateLabel(hwnd, L"Коллизии последнего кадра:",
             16, 24, 230, 18);
@@ -1057,12 +1384,15 @@ static LRESULT CALLBACK StatusWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
         SendMessageW(g_statusStars, WM_SETFONT,
             reinterpret_cast<WPARAM>(g_boldFont ? g_boldFont : g_font), TRUE);
 
-        g_statusHead = CreateFrameView(hwnd, 12, 52, rc.right - 24, 26, false);
+        g_statusTcpTitle = CreateLabel(hwnd, L"Сегменты TCP:", 16, 46, 200, 18);
+        g_statusTcpLog = CreateFrameView(hwnd, 12, 66, rc.right - 24, 58, true);
+
+        g_statusHead = CreateFrameView(hwnd, 12, 132, rc.right - 24, 26, false);
         FitFrameHeaderFont(g_statusHead, frame::fieldNames());
         AppendRichText(g_statusHead, frame::fieldNames(), {}, kTxColor, true);
 
-        g_statusView = CreateFrameView(hwnd, 12, 80, rc.right - 24,
-            rc.bottom - 88, true);
+        g_statusView = CreateFrameView(hwnd, 12, 160, rc.right - 24,
+            std::max<LONG>(60, rc.bottom - 168), true);
 
         RefreshStatus();
         SetTimer(hwnd, kEngineTimer, kEngineIntervalMs, nullptr);
@@ -1111,6 +1441,9 @@ static LRESULT CALLBACK StatusWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
         g_statusCounters = nullptr;
         g_statusHead = nullptr;
         g_statusView = nullptr;
+        g_statusTcpTitle = nullptr;
+        g_statusTcpState = nullptr;
+        g_statusTcpLog = nullptr;
         g_pendingViews.clear();
         UpdateCloseButtons();
         CheckAllWindowsClosed();
@@ -1190,10 +1523,25 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow)
         OnChannelBackoff(delayMs);
         });
 
+    g_tcp.onOutgoing = [](const tcp::Segment& segment) {
+        SendTcpSegment(segment);
+        };
+    g_tcp.onDeliver = [](const uint8_t *data, size_t size) {
+        AppendTcpData(data, size);
+        };
+    g_tcp.onState = [](tcp::State) {
+        UpdateTcpControls();
+        RefreshStatus();
+        };
+    g_tcp.onLog = [](const tcp::Segment& segment, bool tx) {
+        if (tx)
+            AppendTcpLog(tcp::format(segment));
+        };
+
     int x = 40;
     const DWORD WindowStyle = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
     g_controlWnd = CreateWindowExW(0, kControlClass, L"Управление",
-        WindowStyle, x, 60, 370, 270,
+        WindowStyle, x, 60, 370, 330,
         nullptr, nullptr, hInstance, nullptr);
     g_inputWnd = CreateWindowExW(0, kInputClass, L"Ввод сообщений",
         WindowStyle, x + 420, 60, 500, 330,
@@ -1226,14 +1574,7 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow)
     }
 
     UpdateCloseButtons();
-
-    // TEMP-DEMO: проверить отображение коллизий без COM-порта.
-    g_stars = L"* * *";
-    g_attempts = 2;
-    g_collisions = 3;
-    g_busyWaits = 1;
-    g_lastState = channel::State::Backoff;
-    g_lastEvent = L"Коллизия на байте 12 (попытка 2), задержка 50 мс";
+    UpdateTcpControls();
 
     g_serial.setRxCallback([](uint8_t b) {
         if (g_outputWnd)
@@ -1257,6 +1598,9 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow)
         DispatchMessageW(&msg);
     }
 
+    g_tcp.abort();
+    g_link.clear();
+    g_tcpRxPending.clear();
     g_session.cancel();
     g_serial.close();
 

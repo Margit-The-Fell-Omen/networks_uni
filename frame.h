@@ -1,6 +1,6 @@
 //
 // Created by Михаил on 29.09.2026.
-
+//
 
 #pragma once
 #include <cstdint>
@@ -24,15 +24,17 @@ namespace frame
     //   округляем до байтов: ceil(10 / 8) = 2 байта = 16 бит = степень порождающего многочлена.
     //   g(x) = x^16 + x^12 + x^5 + 1 (0x1021) = (x + 1) * p(x), где период p(x) = 32767 >= n = 632,
     //   поэтому одиночная ошибка в любой из 632 позиций даёт уникальный синдром.
-    // Один байт FCS был в исходном кадре, второй взят из резерва (RESERVED_LEN: 10 -> 9),
-    // длина кадра не изменилась.
-    constexpr size_t FCS_LEN       = 2;
-    constexpr size_t RESERVED_LEN  = 9;
-    constexpr size_t SERVICE_LEN   = 2 + FCS_LEN;   // флаг начала сообщения + счётчик оставшихся кадров + FCS
-    constexpr size_t MAX_FRAME_LEN = 100;
-    constexpr size_t MAX_DATA_LEN  = 77;
+    // Один байт FCS был в исходном кадре, второй взят из резерва (RESERVED_LEN: 10 -> 9).
+    // В ЛР6 ещё три байта резерва отведены под поля TCP: SN, AN и байт флагов.
+    // Под обязательные нули конца кадра остаётся 6 байт, длина тела не меняется.
+    constexpr size_t FCS_LEN        = 2;
+    constexpr size_t TCP_HEADER_LEN = 3;    // SN(1) + AN(1) + флаги(1)
+    constexpr size_t RESERVED_LEN   = 6;
+    constexpr size_t SERVICE_LEN    = 2 + FCS_LEN;   // флаг начала сообщения + счётчик оставшихся кадров + FCS
+    constexpr size_t MAX_FRAME_LEN  = 100;
+    constexpr size_t MAX_DATA_LEN   = 77;
 
-    constexpr size_t BODY_LEN      = SERVICE_LEN + MAX_DATA_LEN + RESERVED_LEN;
+    constexpr size_t BODY_LEN      = SERVICE_LEN + MAX_DATA_LEN + TCP_HEADER_LEN + RESERVED_LEN;
 
     // Вставок не больше одной на 63 бита, то есть не больше байта на 63 байта тела
     constexpr size_t STUFF_SLACK     = (BODY_LEN + 62) / 63;
@@ -41,15 +43,18 @@ namespace frame
     // Вариант 1: кадр целиком (флаг + стаффленное тело) не длиннее 100 байт.
     static_assert(MAX_STUFFED_LEN <= MAX_FRAME_LEN, "frame is longer than 100 bytes");
 
-    // | Флаг (8) | Флаг начала (1) | Осталось кадров (1) | Данные (1..77) | FCS (2) | Резерв (9 нулей) |
-    // Кадр заканчивается 9 зарезервированными нулями: по ним приёмник находит конец кадра.
-    // Девять, а не десять: один байт резерва занят вторым байтом FCS (см. расчёт выше).
+    // | Флаг(8) | Начало(1) | Осталось(1) | Данные(1..77) | FCS(2) | SN(1) | AN(1) | Флаги(1) | Резерв(6 нулей) |
+    // Поля SN, AN и флаги занимают первые три байта бывшего девятибайтного резерва.
+    // В режиме без TCP они нулевые, поэтому кадр побайтно совпадает с кадром ЛР4.
     struct Frame
     {
         uint8_t messageStart = 0;  // пока 0; в будущем 1 — первый кадр сообщения
         uint8_t framesLeft = 0;    // пока 0; в будущем — сколько кадров осталось (N..1)
         std::vector<uint8_t> data; // полезная нагрузка — UTF-8 байты сообщения
         uint8_t fcs[FCS_LEN] = {}; // циклический код только от поля данных
+        uint8_t sn = 0;            // TCP sequence number, один байт
+        uint8_t an = 0;            // TCP acknowledgment number, один байт
+        uint8_t flags = 0;         // SYN=0x01, ACK=0x02, FIN=0x04
         uint8_t reserved[RESERVED_LEN] = {}; // обязательные нули: конец кадра
     };
 

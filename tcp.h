@@ -39,6 +39,7 @@ namespace tcp
         void connect();                             // активное открытие
         void send(const uint8_t *p, size_t n);      // в буфер передачи
         void close();                               // отложенный FIN (после опустошения буфера)
+        void abort();                               // сброс без FIN (выключение TCP/закрытие порта)
         void onSegment(const Segment &s);           // разобранный входящий кадр
         void tick();                                // таймеры; вызывать часто
 
@@ -84,6 +85,7 @@ namespace tcp
         std::mt19937 m_rng;
     };
 
-    // "SYN=1,ACK=1,SN=A2,AN=40" (только установленные флаги; значения в hex)
+    // "SN=10100010,AN=00101000,SYN=0,ACK=1,FIN=0"
+    // Значения в том же битовом виде, что и поля кадра.
     std::wstring format(const Segment &s);
 }

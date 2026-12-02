@@ -146,6 +146,10 @@ namespace frame {
             bytes.push_back(f.fcs[i]);
         }
 
+        bytes.push_back(f.sn);
+        bytes.push_back(f.an);
+        bytes.push_back(f.flags);
+
         for (size_t i = 0; i < RESERVED_LEN; i++) {
             bytes.push_back(f.reserved[i]);
         }
@@ -153,11 +157,11 @@ namespace frame {
     }
 
     bool parseBody(const vector<uint8_t> &body, Frame &f) {
-        if (body.size() < 1 + 1 + FCS_LEN + RESERVED_LEN) {
+        if (body.size() < 1 + 1 + FCS_LEN + TCP_HEADER_LEN + RESERVED_LEN) {
             return false;
         }
 
-        size_t dataLen = body.size() - 1 - 1 - FCS_LEN - RESERVED_LEN;
+        size_t dataLen = body.size() - 1 - 1 - FCS_LEN - TCP_HEADER_LEN - RESERVED_LEN;
         if (dataLen > MAX_DATA_LEN)
             return false;
 
@@ -169,8 +173,13 @@ namespace frame {
             f.fcs[i] = body[2 + dataLen + i];
         }
 
+        const size_t tcpOffset = 2 + dataLen + FCS_LEN;
+        f.sn = body[tcpOffset];
+        f.an = body[tcpOffset + 1];
+        f.flags = body[tcpOffset + 2];
+
         for (size_t i = 0; i < RESERVED_LEN; i++) {
-            f.reserved[i] = body[2 + FCS_LEN + dataLen + i];
+            f.reserved[i] = body[tcpOffset + TCP_HEADER_LEN + i];
             if (f.reserved[i] != 0)   // резерв обязан быть нулевым, иначе кадр сбойный
                 return false;
         }
@@ -253,35 +262,11 @@ namespace frame {
         return NOT_FOUND;
     }
 
-    // Конец кадра — 10 зарезервированных нулей. Возвращает позицию сразу за ними.
-    // Нули могут начаться раньше (например, с FCS = 0), поэтому берём конец всей
-    // нулевой последовательности: кадр заканчивается там, где она закончилась.
-    // Если буфер оборвался ровно на 10 нулях — ждём ещё байт: последовательность
-    // может продолжиться, и тогда кадр ещё не дослан.
-    static long findFrameEnd(const vector<uint8_t> &buf, size_t from) {
-        for (size_t i = from; i + RESERVED_LEN <= buf.size(); i++) {
-            if (buf[i] != 0)
-                continue;
-
-            size_t j = i;
-            while (j < buf.size() && buf[j] == 0)
-                j++;
-
-            if (j - i < RESERVED_LEN)
-                continue;
-            if (j == buf.size() && j - i == RESERVED_LEN)
-                return -1;
-
-            return (long)j;
-        }
-        return -1;
-    }
-
     vector<Frame> Receiver::feed(const uint8_t *p, size_t n) {
         m_buf.insert(m_buf.end(), p, p + n);
         m_lastByte = std::chrono::steady_clock::now();
         vector<Frame> out;
-        process(out);
+        process(out, false);
         return out;
     }
 

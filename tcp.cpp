@@ -5,8 +5,6 @@
 #include "tcp.h"
 
 #include <algorithm>
-#include <iomanip>
-#include <sstream>
 
 namespace tcp {
     const wchar_t *stateName(State s) {
@@ -130,6 +128,11 @@ namespace tcp {
 
         m_closeRequested = true;
         pump();
+    }
+
+    void Connection::abort() {
+        reset();
+        setState(State::Closed);
     }
 
     void Connection::pump() {
@@ -289,10 +292,13 @@ namespace tcp {
 
         if (!s.data.empty())
         {
+            // Буфер приёма TCP: данные сначала накапливаются после разбора кадра,
+            // затем отдаются приложению в правильном порядке.
             m_rxBuf.insert(m_rxBuf.end(), s.data.begin(), s.data.end());
             m_rcvNxt = static_cast<uint8_t>(m_rcvNxt + s.data.size());
-            if (onDeliver)
-                onDeliver(s.data.data(), s.data.size());
+            if (onDeliver && !m_rxBuf.empty())
+                onDeliver(m_rxBuf.data(), m_rxBuf.size());
+            m_rxBuf.clear();
         }
         if (hasFin)
             m_rcvNxt = static_cast<uint8_t>(m_rcvNxt + 1);
@@ -334,26 +340,20 @@ namespace tcp {
         }
     }
 
+    static std::wstring bits8(uint8_t value)
+    {
+        std::wstring out(8, L'0');
+        for (int i = 0; i < 8; ++i)
+            out[static_cast<size_t>(i)] = ((value >> (7 - i)) & 1) ? L'1' : L'0';
+        return out;
+    }
+
     std::wstring format(const Segment &s)
     {
-        std::wostringstream o;
-        bool first = true;
-        auto flag = [&](uint8_t bit, const wchar_t *name) {
-            if (!(s.flags & bit))
-                return;
-            if (!first)
-                o << L',';
-            o << name << L"=1";
-            first = false;
-        };
-        flag(SYN, L"SYN");
-        flag(ACK, L"ACK");
-        flag(FIN, L"FIN");
-        if (!first)
-            o << L',';
-        o << std::uppercase << std::hex << std::setfill(L'0')
-          << L"SN=" << std::setw(2) << static_cast<int>(s.sn)
-          << L",AN=" << std::setw(2) << static_cast<int>(s.an);
-        return o.str();
+        std::wstring out = L"SN=" + bits8(s.sn) + L",AN=" + bits8(s.an);
+        out += std::wstring(L",SYN=") + ((s.flags & SYN) ? L'1' : L'0');
+        out += std::wstring(L",ACK=") + ((s.flags & ACK) ? L'1' : L'0');
+        out += std::wstring(L",FIN=") + ((s.flags & FIN) ? L'1' : L'0');
+        return out;
     }
 }
