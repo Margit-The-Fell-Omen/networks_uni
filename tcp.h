@@ -1,8 +1,8 @@
 #pragma once
+#include <array>
 #include <cstdint>
 #include <cstddef>
 #include <chrono>
-#include <deque>
 #include <functional>
 #include <random>
 #include <string>
@@ -14,10 +14,13 @@ namespace tcp
     constexpr uint8_t ACK = 1 << 1;     // подтверждение от приёмника
     constexpr uint8_t FIN = 1 << 2;     // передача закончена -> закрываем сторону соединения
 
-    constexpr size_t MSS           = 77;   // = frame::MAX_DATA_LEN, но tcp от frame не зависит
-    constexpr int    RTO_MS        = 500;  // фиксированный таймаут повтора
-    constexpr int    MAX_RETRIES   = 10;   // повторов одного сегмента до обрыва соединения
-    constexpr int    DUP_ACK_LIMIT = 3;    // порог Fast Retransmit
+    constexpr size_t MSS              = 77;   // = frame::MAX_DATA_LEN
+    constexpr size_t TCP_BUFFER_SIZE  = 256;  // фиксированный размер буферов TCP
+    constexpr int    RTO_MS           = 500;  // фиксированный таймаут повтора
+    constexpr int    MAX_RETRIES      = 10;   // повторов одного сегмента до обрыва соединения
+    constexpr int    DUP_ACK_LIMIT    = 3;    // порог Fast Retransmit
+
+    static_assert(TCP_BUFFER_SIZE >= MSS, "TCP buffer must hold at least one segment");
 
     struct Segment
     {
@@ -37,7 +40,7 @@ namespace tcp
 
         void listen();                              // пассивное открытие
         void connect();                             // активное открытие
-        void send(const uint8_t *p, size_t n);      // в буфер передачи
+        bool send(const uint8_t *p, size_t n);      // в буфер передачи, false если не помещается
         void close();                               // отложенный FIN (после опустошения буфера)
         void abort();                               // сброс без FIN (выключение TCP/закрытие порта)
         void onSegment(const Segment &s);           // разобранный входящий кадр
@@ -50,6 +53,9 @@ namespace tcp
 
         State state() const { return m_state; }
 
+        // Все данные буфера передачи отправлены и подтверждены.
+        bool txIdle() const { return m_txCount == 0 && !m_inFlight; }
+        size_t txFree() const { return TCP_BUFFER_SIZE - m_txCount; }
 
     private:
         void reset();
@@ -70,8 +76,14 @@ namespace tcp
         uint8_t m_sndNxt = 0;   // следующий к отправке
         uint8_t m_rcvNxt = 0;   // следующий ожидаемый
 
-        std::deque<uint8_t>  m_txBuf;      // буфер передачи
-        std::vector<uint8_t> m_rxBuf;      // буфер приёма 
+        std::array<uint8_t, TCP_BUFFER_SIZE> m_txBuf{}; // буфер передачи
+        size_t m_txHead = 0;
+        size_t m_txTail = 0;
+        size_t m_txCount = 0;
+
+        std::array<uint8_t, TCP_BUFFER_SIZE> m_rxBuf{}; // буфер приёма
+        size_t m_rxCount = 0;
+
         bool    m_inFlight = false;
         Segment m_lastSent;                // для повтора
         std::chrono::steady_clock::time_point m_deadline;

@@ -24,7 +24,18 @@ std::vector<std::wstring> SerialPort::enumeratePorts()
         if (r != ERROR_SUCCESS || type != REG_SZ)
             continue;
 
-        result.emplace_back(reinterpret_cast<wchar_t *>(valueData));
+        const std::wstring port(reinterpret_cast<wchar_t *>(valueData));
+
+        // Показываем только те порты, которые реально можно открыть.
+        // Это скрывает стандартные /dev/ttyS*, недоступные пользователю.
+        const std::wstring path = L"\\\\.\\" + port;
+        HANDLE probe = CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE, 0,
+                                   nullptr, OPEN_EXISTING, FILE_FLAG_OVERLAPPED, nullptr);
+        if (probe == INVALID_HANDLE_VALUE)
+            continue;
+        CloseHandle(probe);
+
+        result.push_back(port);
     }
 
     RegCloseKey(hKey);

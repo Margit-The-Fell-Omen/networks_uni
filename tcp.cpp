@@ -36,8 +36,8 @@ namespace tcp {
     }
 
     void Connection::reset() {
-        m_txBuf.clear();
-        m_rxBuf.clear();
+        m_txHead = m_txTail = m_txCount = 0;
+        m_rxCount = 0;
         m_inFlight = false;
         m_retries = 0;
         m_dupAcks = 0;
@@ -108,15 +108,23 @@ namespace tcp {
         emitTracked(syn);
     }
 
-    void Connection::send(const uint8_t *p, size_t n) {
-        if (m_state != State::SynSent && m_state != State::SynRcvd &&  m_state != State::Established && m_state != State::CloseWait) {
-            return;
-        }
+    bool Connection::send(const uint8_t *p, size_t n) {
+        if (m_state != State::SynSent && m_state != State::SynRcvd &&
+            m_state != State::Established && m_state != State::CloseWait)
+            return false;
         if (m_closeRequested)
-            return;
+            return false;
+        if (n > TCP_BUFFER_SIZE - m_txCount)
+            return false;                       // фиксированный буфер переполнен
 
-        m_txBuf.insert(m_txBuf.end(), p, p + n);
+        for (size_t i = 0; i < n; ++i) {
+            m_txBuf[m_txTail] = p[i];
+            m_txTail = (m_txTail + 1) % TCP_BUFFER_SIZE;
+            ++m_txCount;
+        }
+
         pump();
+        return true;
     }
 
     void Connection::close() {
@@ -141,15 +149,19 @@ namespace tcp {
         if (m_state != State::Established && m_state != State::CloseWait)
             return;
 
-        if (!m_txBuf.empty()) {
-            const size_t n = std::min(MSS, m_txBuf.size());
+        if (m_txCount > 0) {
+            const size_t n = std::min(MSS, m_txCount);
             Segment d;
             d.flags = ACK;
             d.sn = m_sndNxt;
             d.an = m_rcvNxt;
-            d.data.assign(m_txBuf.begin(), m_txBuf.begin() + static_cast<std::ptrdiff_t>(n));
-            m_txBuf.erase(m_txBuf.begin(), m_txBuf.begin() + static_cast<std::ptrdiff_t>(n));
-            m_sndNxt = static_cast<uint8_t>(m_sndNxt+n);
+            d.data.resize(n);
+            for (size_t i = 0; i < n; ++i) {
+                d.data[i] = m_txBuf[m_txHead];
+                m_txHead = (m_txHead + 1) % TCP_BUFFER_SIZE;
+                --m_txCount;
+            }
+            m_sndNxt = static_cast<uint8_t>(m_sndNxt + n);
             emitTracked(d);
             return;
         }
@@ -292,13 +304,19 @@ namespace tcp {
 
         if (!s.data.empty())
         {
-            // Буфер приёма TCP: данные сначала накапливаются после разбора кадра,
-            // затем отдаются приложению в правильном порядке.
-            m_rxBuf.insert(m_rxBuf.end(), s.data.begin(), s.data.end());
+            // Буфер приёма TCP фиксированного размера: данные сначала
+            // накапливаются после разбора кадра, затем отдаются приложению.
+            if (s.data.size() > TCP_BUFFER_SIZE - m_rxCount) {
+                sendAck();
+                return;
+            }
+            for (uint8_t byte : s.data)
+                m_rxBuf[m_rxCount++] = byte;
+
             m_rcvNxt = static_cast<uint8_t>(m_rcvNxt + s.data.size());
-            if (onDeliver && !m_rxBuf.empty())
-                onDeliver(m_rxBuf.data(), m_rxBuf.size());
-            m_rxBuf.clear();
+            if (onDeliver && m_rxCount > 0)
+                onDeliver(m_rxBuf.data(), m_rxCount);
+            m_rxCount = 0;
         }
         if (hasFin)
             m_rcvNxt = static_cast<uint8_t>(m_rcvNxt + 1);
