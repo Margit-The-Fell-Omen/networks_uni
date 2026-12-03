@@ -10,6 +10,8 @@
 
 namespace linkemu {
 
+    using Tag = uint64_t;               // метка кадра, чтобы UI мог найти его в логе
+
     constexpr int LOSS_PERCENT    = 10;
     constexpr int REORDER_PERCENT = 40;
 
@@ -33,9 +35,10 @@ namespace linkemu {
         Config config;
 
         std::function<void(Event, size_t size)> onEvent;
+        std::function<void(Event, size_t size, Tag tag)> onTaggedEvent;
 
         // Кадр, готовый к отправке (из цепочки TCP).
-        void push(std::vector<uint8_t> frameBytes);
+        void push(std::vector<uint8_t> frameBytes, Tag tag = 0);
 
         bool pop(std::vector<uint8_t> &out);
 
@@ -48,6 +51,7 @@ namespace linkemu {
         {
             std::vector<uint8_t> bytes;
             std::chrono::steady_clock::time_point at;
+            Tag tag = 0;
         };
 
         void release();                 // применить потерю/перестановку к партии

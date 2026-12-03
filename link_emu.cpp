@@ -29,7 +29,7 @@ namespace linkemu
         return std::uniform_int_distribution<int>(min, max)(m_rng);
     }
 
-    void Emulator::push(std::vector<uint8_t> frameBytes)
+    void Emulator::push(std::vector<uint8_t> frameBytes, Tag tag)
     {
         if (frameBytes.empty())
             return;
@@ -40,7 +40,7 @@ namespace linkemu
             return;
         }
 
-        m_held.push_back({std::move(frameBytes), std::chrono::steady_clock::now()});
+        m_held.push_back({std::move(frameBytes), std::chrono::steady_clock::now(), tag});
     }
 
     bool Emulator::pop(std::vector<uint8_t> &out)
@@ -73,10 +73,12 @@ namespace linkemu
         if (!m_held.empty() && roll(config.lossPercent))
         {
             const int i = randomInt(0, static_cast<int>(m_held.size()) - 1);
-            const size_t size = m_held[static_cast<size_t>(i)].bytes.size();
+            Held lost = std::move(m_held[static_cast<size_t>(i)]);
             m_held.erase(m_held.begin() + i);
             if (onEvent)
-                onEvent(Event::Lost, size);
+                onEvent(Event::Lost, lost.bytes.size());
+            if (onTaggedEvent)
+                onTaggedEvent(Event::Lost, lost.bytes.size(), lost.tag);
         }
 
         if (m_held.size() >= 2 && roll(config.reorderPercent))
@@ -87,9 +89,17 @@ namespace linkemu
             if (j >= i)
                 ++j;                    // j != i
             const size_t size = m_held[static_cast<size_t>(i)].bytes.size();
+            const size_t sizeJ = m_held[static_cast<size_t>(j)].bytes.size();
+            const Tag tagI = m_held[static_cast<size_t>(i)].tag;
+            const Tag tagJ = m_held[static_cast<size_t>(j)].tag;
             std::swap(m_held[static_cast<size_t>(i)], m_held[static_cast<size_t>(j)]);
             if (onEvent)
                 onEvent(Event::Swapped, size);
+            if (onTaggedEvent)
+            {
+                onTaggedEvent(Event::Swapped, size, tagI);
+                onTaggedEvent(Event::Swapped, sizeJ, tagJ);
+            }
         }
 
         for (auto &h : m_held)

@@ -3,8 +3,10 @@
 #include <richedit.h>
 #include <algorithm>
 #include <cstddef>
+#include <cstdint>
 #include <deque>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #include "serial.h"
@@ -107,7 +109,24 @@ namespace
     int g_collisions = 0;
     int g_busyWaits = 0;
     channel::State g_lastState = channel::State::Idle;
-    std::deque<frame::FrameView> g_pendingViews;
+
+    // Кадр, ожидающий вывода в окно «Состояние», и его метка для
+    // последующего подчёркивания потерянных/переставленных кадров.
+    struct PendingFrameView
+    {
+        frame::FrameView view;
+        uint64_t tag = 0;
+    };
+    struct FrameTextRange
+    {
+        int start = 0;
+        int end = 0;
+    };
+    std::deque<PendingFrameView> g_pendingViews;
+    std::unordered_map<uint64_t, FrameTextRange> g_frameRanges;
+    std::unordered_map<uint64_t, COLORREF> g_pendingFrameMarks;
+    uint64_t g_nextFrameTag = 1;
+
     COLORREF g_stateColor = RGB(0, 0, 0);
     COLORREF g_starsColor = RGB(128, 128, 128);
 }
@@ -567,7 +586,7 @@ static void AppendTcpLog(const std::wstring& text)
 {
     if (!g_statusTcpLog)
         return;
-    const std::wstring line = text + L" ";
+    const std::wstring line = text + L"    ";
     AppendToEdit(g_statusTcpLog, line.c_str());
 }
 
@@ -619,6 +638,67 @@ static void AppendRxFrameView(HWND view, const frame::FrameView& fv, COLORREF co
     mask.push_back(false);
 
     AppendRichText(view, text, mask, color);
+}
+
+// Возвращает конец текста в системе координат EM_SETSEL/EM_EXGETSEL.
+// GetWindowTextLengthW для RichEdit считает переводы строк иначе, поэтому
+// для диапазонов форматирования используем именно EM_EXGETSEL.
+static int FrameViewEnd(HWND view)
+{
+    if (!view)
+        return 0;
+
+    const int len = GetWindowTextLengthW(view);
+    SendMessageW(view, EM_SETSEL, len, len);
+    CHARRANGE cr = {};
+    SendMessageW(view, EM_EXGETSEL, 0, reinterpret_cast<LPARAM>(&cr));
+    return static_cast<int>(cr.cpMax);
+}
+
+// Подчёркивает готовый блок кадра в окне «Состояние». Цвет:
+// потерян — красный, переставлен — фиолетовый.
+static void ApplyFrameUnderline(int start, int end, COLORREF color)
+{
+    if (!g_statusView)
+        return;
+
+    const int len = FrameViewEnd(g_statusView);
+    if (start < 0 || end <= start || end > len)
+        return;
+
+    SendMessageW(g_statusView, EM_SETREADONLY, FALSE, 0);
+    SendMessageW(g_statusView, EM_SETSEL, start, end);
+
+    CHARFORMATW cf = {};
+    cf.cbSize = sizeof(cf);
+    cf.dwMask = CFM_UNDERLINE | CFM_COLOR;
+    cf.dwEffects = CFE_UNDERLINE;
+    cf.crTextColor = color;
+    SendMessageW(g_statusView, EM_SETCHARFORMAT, SCF_SELECTION,
+        reinterpret_cast<LPARAM>(&cf));
+
+    SendMessageW(g_statusView, EM_SETSEL, len, len);
+    SendMessageW(g_statusView, EM_SETREADONLY, TRUE, 0);
+    SendMessageW(g_statusView, EM_SCROLLCARET, 0, 0);
+    SendMessageW(g_statusView, WM_VSCROLL, SB_BOTTOM, 0);
+}
+
+static void MarkFrame(uint64_t tag, COLORREF color)
+{
+    if (tag == 0)
+        return;
+
+    auto it = g_frameRanges.find(tag);
+    if (it == g_frameRanges.end())
+    {
+        // Кадр ещё не выведен в окно состояния — запомним пометку.
+        g_pendingFrameMarks[tag] = color;
+        return;
+    }
+
+    const FrameTextRange range = it->second;
+    g_frameRanges.erase(it);
+    ApplyFrameUnderline(range.start, range.end, color);
 }
 
 static void SendFrameData(const std::vector<uint8_t>& data)
@@ -690,10 +770,11 @@ static void SendTcpSegment(const tcp::Segment& segment)
 
     if (g_linkEnabled) {
         // Эмулятор хранит только байты, поэтому кадр показываем сразу,
-        // а не после задержки/потери.
-        g_pendingViews.push_back(std::move(job.view));
+        // а не после задержки/потери. Метка связывает кадр с событием СПД.
+        const uint64_t tag = g_nextFrameTag++;
+        g_pendingViews.push_back({std::move(job.view), tag});
         job.hasView = false;
-        g_link.push(std::move(job.bytes));
+        g_link.push(std::move(job.bytes), tag);
     } else {
         g_txQueue.push_back(std::move(job));
     }
@@ -870,8 +951,23 @@ static void RefreshStatus()
     {
         if (!g_pendingViews.empty())
         {
-            for (const frame::FrameView& view : g_pendingViews)
-                AppendTxFrameView(g_statusView, view, kTxColor);
+            for (const PendingFrameView& pending : g_pendingViews)
+            {
+                const int start = FrameViewEnd(g_statusView);
+                AppendTxFrameView(g_statusView, pending.view, kTxColor);
+                const int end = FrameViewEnd(g_statusView);
+                if (pending.tag != 0 && end > start)
+                {
+                    g_frameRanges[pending.tag] = FrameTextRange{start, end};
+
+                    auto mark = g_pendingFrameMarks.find(pending.tag);
+                    if (mark != g_pendingFrameMarks.end())
+                    {
+                        ApplyFrameUnderline(start, end, mark->second);
+                        g_pendingFrameMarks.erase(mark);
+                    }
+                }
+            }
             g_pendingViews.clear();
         }
     }
@@ -896,7 +992,7 @@ static void StartNextFrame()
     g_lastState = channel::State::Listening;
     g_lastEvent = L"Кадр подготовлен к передаче";
     if (job.hasView)
-        g_pendingViews.push_back(std::move(job.view));
+        g_pendingViews.push_back({std::move(job.view), 0});
 
     g_session.start(std::move(job.bytes), job.config);
 }
@@ -1457,6 +1553,8 @@ static LRESULT CALLBACK StatusWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
         g_statusTcpState = nullptr;
         g_statusTcpLog = nullptr;
         g_pendingViews.clear();
+        g_frameRanges.clear();
+        g_pendingFrameMarks.clear();
         UpdateCloseButtons();
         CheckAllWindowsClosed();
         return 0;
@@ -1558,6 +1656,11 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow)
     g_tcp.onLog = [](const tcp::Segment& segment, bool tx) {
         if (tx)
             AppendTcpLog(tcp::format(segment));
+        };
+    g_link.onTaggedEvent = [](linkemu::Event event, size_t, linkemu::Tag tag) {
+        MarkFrame(tag, event == linkemu::Event::Lost
+            ? RGB(200, 0, 0)
+            : RGB(160, 0, 160));
         };
 
     int x = 40;
