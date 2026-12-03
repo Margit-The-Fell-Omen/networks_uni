@@ -1227,14 +1227,6 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow)
 
     UpdateCloseButtons();
 
-    // TEMP-DEMO: проверить отображение коллизий без COM-порта.
-    g_stars = L"* * *";
-    g_attempts = 2;
-    g_collisions = 3;
-    g_busyWaits = 1;
-    g_lastState = channel::State::Backoff;
-    g_lastEvent = L"Коллизия на байте 12 (попытка 2), задержка 50 мс";
-
     g_serial.setRxCallback([](uint8_t b) {
         if (g_outputWnd)
             PostMessageW(g_outputWnd, WM_APP_RX, static_cast<WPARAM>(b), 0);
