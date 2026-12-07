@@ -5,7 +5,6 @@
 #include <cstdint>
 #include <functional>
 #include <random>
-#include <string>
 #include <vector>
 
 namespace channel
@@ -35,31 +34,10 @@ namespace channel
         int chunkBytes = CHUNK_BYTES;
     };
 
-    enum class State
-    {
-        Idle,
-        Listening,
-        Busy,
-        Transmitting,
-        Collision,
-        Jam,
-        Backoff,
-        Done,
-        Error,
-        Cancelled
-    };
-
-    const wchar_t *stateName(State state);
-
     struct Result
     {
-        bool success = false;
-        bool cancelled = false;
-        bool mediumError = false;
         int collisions = 0;
         int attempts = 0;
-        int busyWaits = 0;
-        int backoffMs = 0;
     };
 
     // Пошаговая реализация CSMA/CD. Один tick() выполняет один шаг:
@@ -69,41 +47,31 @@ namespace channel
     {
     public:
         using SendFn = std::function<bool(const uint8_t *data, size_t size)>;
-        using StateFn = std::function<void(State state)>;
         using CollisionFn = std::function<void(int byteIndex, int attempt)>;
-        using BackoffFn = std::function<void(int delayMs)>;
-        using ProgressFn = std::function<void(int sent, int total)>;
 
         Session();
 
         void setSend(SendFn fn) { m_send = std::move(fn); }
-        void setOnState(StateFn fn) { m_onState = std::move(fn); }
         void setOnCollision(CollisionFn fn) { m_onCollision = std::move(fn); }
-        void setOnBackoff(BackoffFn fn) { m_onBackoff = std::move(fn); }
-        void setOnProgress(ProgressFn fn) { m_onProgress = std::move(fn); }
 
         void start(std::vector<uint8_t> frame, const Config &config);
         bool tick();
         void cancel();
 
         bool running() const { return m_running; }
-        State state() const { return m_state; }
-        const Result &result() const { return m_result; }
 
     private:
         enum class Phase { Idle, Listen, WaitBusy, Send, WaitBackoff, Finished };
 
-        void setState(State state);
         bool roll(int percent);
         int randomInt(int min, int max);
         void waitFor(int ms);
-        void finish(State state);
+        void finish();
 
         std::vector<uint8_t> m_frame;
         Config m_config;
         Result m_result;
         Phase m_phase = Phase::Idle;
-        State m_state = State::Idle;
         bool m_running = false;
 
         int m_sent = 0;
@@ -114,9 +82,6 @@ namespace channel
         std::mt19937 m_rng;
 
         SendFn m_send;
-        StateFn m_onState;
         CollisionFn m_onCollision;
-        BackoffFn m_onBackoff;
-        ProgressFn m_onProgress;
     };
 }

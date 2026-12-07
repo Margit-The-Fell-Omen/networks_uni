@@ -51,15 +51,11 @@ namespace
     HWND g_inputEdit = nullptr;
     HWND g_outputEdit = nullptr;
     HWND g_statusTx = nullptr;
-    HWND g_statusState = nullptr;
-    HWND g_statusStarsTitle = nullptr;
     HWND g_statusStars = nullptr;
-    HWND g_statusCounters = nullptr;
     HWND g_statusHead = nullptr;
     HWND g_statusView = nullptr;
 
     std::vector<std::wstring> g_ports;
-    std::wstring g_currentPort;
     std::wstring g_pendingText;
     DWORD g_currentBaud = 9600;
 
@@ -79,13 +75,7 @@ namespace
 
     // Состояние, которое читает окно «Состояние».
     std::wstring g_stars;
-    std::wstring g_lastEvent;
-    int g_attempts = 0;
-    int g_collisions = 0;
-    int g_busyWaits = 0;
-    channel::State g_lastState = channel::State::Idle;
     std::deque<frame::FrameView> g_pendingViews;
-    COLORREF g_stateColor = RGB(0, 0, 0);
     COLORREF g_starsColor = RGB(128, 128, 128);
 }
 
@@ -98,24 +88,6 @@ static HWND CreateLabel(HWND parent, const wchar_t* text, int x, int y, int w, i
 {
     HWND ctl = CreateWindowExW(0, L"STATIC", text,
         WS_CHILD | WS_VISIBLE | SS_LEFT,
-        x, y, w, h, parent, nullptr, nullptr, nullptr);
-    SetFont(ctl);
-    return ctl;
-}
-
-static HWND CreateLabelRight(HWND parent, const wchar_t* text, int x, int y, int w, int h)
-{
-    HWND ctl = CreateWindowExW(0, L"STATIC", text,
-        WS_CHILD | WS_VISIBLE | SS_RIGHT,
-        x, y, w, h, parent, nullptr, nullptr, nullptr);
-    SetFont(ctl);
-    return ctl;
-}
-
-static HWND CreateStatusText(HWND parent, const wchar_t* text, int x, int y, int w, int h)
-{
-    HWND ctl = CreateWindowExW(0, L"EDIT", text,
-        WS_CHILD | WS_VISIBLE | ES_READONLY | ES_LEFT,
         x, y, w, h, parent, nullptr, nullptr, nullptr);
     SetFont(ctl);
     return ctl;
@@ -135,110 +107,11 @@ static void SetLabel(HWND hwnd, const std::wstring& text)
         SetWindowTextW(hwnd, text.c_str());
 }
 
-static std::wstring StateText(channel::State state)
+static void OnChannelCollision(int, int)
 {
-    switch (state)
-    {
-    case channel::State::Idle:         return L"ожидание";
-    case channel::State::Done:         return L"свободен (кадр передан)";
-    case channel::State::Error:        return L"ошибка";
-    default:                           return channel::stateName(state);
-    }
-}
-
-static COLORREF StateColor(channel::State state)
-{
-    switch (state)
-    {
-    case channel::State::Busy:         return RGB(180, 100, 0);
-    case channel::State::Transmitting: return RGB(0, 90, 170);
-    case channel::State::Collision:
-    case channel::State::Jam:
-    case channel::State::Error:        return RGB(200, 0, 0);
-    case channel::State::Backoff:      return RGB(150, 0, 150);
-    case channel::State::Done:         return RGB(0, 128, 0);
-    default:                           return RGB(0, 0, 0);
-    }
-}
-
-static void OnChannelState(channel::State state)
-{
-    g_lastState = state;
-
-    switch (state)
-    {
-    case channel::State::Listening:
-        g_lastEvent = L"Прослушивание канала";
-        break;
-    case channel::State::Busy:
-        ++g_busyWaits;
-        g_lastEvent = L"Канал занят, ожидание";
-        break;
-    case channel::State::Transmitting:
-        ++g_attempts;
-        g_lastEvent = L"Передача кадра";
-        break;
-    case channel::State::Collision:
-    case channel::State::Jam:
-    case channel::State::Backoff:
-        break;
-    case channel::State::Done:
-        g_lastEvent = L"Кадр передан";
-        break;
-    case channel::State::Error:
-        g_lastEvent = L"Кадр не передан";
-        break;
-    case channel::State::Cancelled:
-        g_lastEvent = L"Передача отменена";
-        break;
-    default:
-        break;
-    }
-}
-
-static void OnChannelCollision(int byteIndex, int attempt)
-{
-    ++g_collisions;
     if (!g_stars.empty())
         g_stars += L' ';
     g_stars += L'*';
-
-    wchar_t buf[128];
-    wsprintfW(buf, L"Коллизия на байте %d (попытка %d)", byteIndex + 1, attempt);
-    g_lastEvent = buf;
-}
-
-static void OnChannelBackoff(int delayMs)
-{
-    if (!g_lastEvent.empty())
-        g_lastEvent += L", задержка " + std::to_wstring(delayMs) + L" мс";
-    else
-        g_lastEvent = L"Задержка " + std::to_wstring(delayMs) + L" мс";
-}
-
-static void OnSessionFinished()
-{
-    const channel::Result& result = g_session.result();
-
-    g_attempts = result.attempts;
-    g_collisions = result.collisions;
-    g_busyWaits = result.busyWaits;
-
-    if (result.cancelled)
-    {
-        g_lastState = channel::State::Cancelled;
-        g_lastEvent = L"Передача отменена";
-    }
-    else if (result.success)
-    {
-        g_lastState = channel::State::Done;
-        g_lastEvent = L"Кадр передан";
-    }
-    else
-    {
-        g_lastState = channel::State::Error;
-        g_lastEvent = result.mediumError ? L"Ошибка обмена с портом" : L"Исчерпаны попытки передачи";
-    }
 }
 
 static int AliveCount()
@@ -500,7 +373,7 @@ static void AppendTxFrameView(HWND view, const frame::FrameView& fv, COLORREF co
     mask.push_back(false);
     mask.push_back(false);
 
-    if (fv.hasErrorRow) {
+    if (g_errorsEnabled) {
         text += fv.afterError + L"\r\n";
         mask.insert(mask.end(), fv.errorUnderline.begin(), fv.errorUnderline.end());
         mask.push_back(false);
@@ -515,7 +388,7 @@ static void AppendRxFrameView(HWND view, const frame::FrameView& fv, COLORREF co
     std::wstring text;
     std::vector<bool> mask;
 
-    if (fv.hasErrorRow) {
+    if (g_errorsEnabled) {
         text += fv.afterError + L"\r\n";
         mask.insert(mask.end(), fv.errorUnderline.begin(), fv.errorUnderline.end());
         mask.push_back(false);
@@ -602,29 +475,6 @@ static void RefreshStatus()
     if (g_statusTx)
         SetLabel(g_statusTx, L"Передано байт: " + std::to_wstring(g_serial.transmitted()));
 
-    if (g_statusState)
-    {
-        std::wstring text = L"Состояние канала: ";
-        COLORREF color = StateColor(g_lastState);
-
-        if (!g_multiAccessEnabled && !g_session.running())
-        {
-            text += L"эмуляция выключена";
-            color = RGB(110, 110, 110);
-        }
-        else
-        {
-            text += StateText(g_lastState);
-        }
-
-        SetLabel(g_statusState, text);
-        if (color != g_stateColor)
-        {
-            g_stateColor = color;
-            InvalidateRect(g_statusState, nullptr, TRUE);
-        }
-    }
-
     if (g_statusStars)
     {
         SetLabel(g_statusStars, g_stars.empty() ? L"—" : g_stars);
@@ -635,17 +485,6 @@ static void RefreshStatus()
             g_starsColor = color;
             InvalidateRect(g_statusStars, nullptr, TRUE);
         }
-    }
-
-    if (g_statusCounters)
-    {
-        wchar_t buf[512];
-        wsprintfW(buf, L"Попытки: %d   Коллизий: %d   Ожиданий канала: %d",
-                  g_attempts, g_collisions, g_busyWaits);
-        std::wstring counters = buf;
-        if (!g_lastEvent.empty())
-            counters += L"   |   " + g_lastEvent;
-        SetLabel(g_statusCounters, counters);
     }
 
     if (g_statusView)
@@ -672,11 +511,6 @@ static void StartNextFrame()
     g_txQueue.pop_front();
 
     g_stars.clear();
-    g_attempts = 0;
-    g_collisions = 0;
-    g_busyWaits = 0;
-    g_lastState = channel::State::Listening;
-    g_lastEvent = L"Кадр подготовлен к передаче";
     g_pendingViews.push_back(std::move(job.view));
 
     g_session.start(std::move(job.bytes), job.config);
@@ -693,10 +527,7 @@ static void EngineTick()
     }
 
     if (g_session.running() && !justStarted)
-    {
-        if (!g_session.tick())
-            OnSessionFinished();
-    }
+        g_session.tick();
 
     RefreshStatus();
 }
@@ -851,7 +682,6 @@ static LRESULT CALLBACK ControlWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
                     return 0;
                 }
 
-                g_currentPort = port;
                 g_currentBaud = baud;
                 g_receiver = frame::Receiver();
                 g_pendingText.clear();
@@ -1048,7 +878,7 @@ static LRESULT CALLBACK StatusWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
 
         g_statusTx = CreateLabel(hwnd, L"Передано байт: 0", 16, 4, 300, 18);
 
-        g_statusStarsTitle = CreateLabel(hwnd, L"Коллизии последнего кадра:",
+        CreateLabel(hwnd, L"Коллизии последнего кадра:",
             16, 24, 230, 18);
 
         g_statusStars = CreateWindowExW(0, L"STATIC", L"—",
@@ -1105,10 +935,7 @@ static LRESULT CALLBACK StatusWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
         KillTimer(hwnd, kEngineTimer);
         if (hwnd == g_statusWnd) g_statusWnd = nullptr;
         g_statusTx = nullptr;
-        g_statusState = nullptr;
-        g_statusStarsTitle = nullptr;
         g_statusStars = nullptr;
-        g_statusCounters = nullptr;
         g_statusHead = nullptr;
         g_statusView = nullptr;
         g_pendingViews.clear();
@@ -1180,14 +1007,8 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow)
     g_session.setSend([](const uint8_t *data, size_t size) {
         return g_serial.sendBytes(data, size);
         });
-    g_session.setOnState([](channel::State state) {
-        OnChannelState(state);
-        });
     g_session.setOnCollision([](int byteIndex, int attempt) {
         OnChannelCollision(byteIndex, attempt);
-        });
-    g_session.setOnBackoff([](int delayMs) {
-        OnChannelBackoff(delayMs);
         });
 
     int x = 40;

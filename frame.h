@@ -88,7 +88,6 @@ namespace frame
         std::wstring before;             // значения до стаффинга
         std::wstring after;              // после стаффинга
         std::vector<bool> afterUnderline;// маска подчёркивания для каждого символа after
-        bool hasErrorRow = false;
         std::wstring afterError;         // после эмуляции ошибки (в том виде, как ушло в порт)
         std::vector<bool> errorUnderline;// подчёркнут искажённый бит
     };

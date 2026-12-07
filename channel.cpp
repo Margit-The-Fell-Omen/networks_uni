@@ -4,24 +4,6 @@
 
 namespace channel
 {
-    const wchar_t *stateName(State state)
-    {
-        switch (state)
-        {
-        case State::Idle:         return L"ожидание";
-        case State::Listening:    return L"прослушивание канала";
-        case State::Busy:         return L"канал занят";
-        case State::Transmitting: return L"передача кадра";
-        case State::Collision:    return L"коллизия";
-        case State::Jam:          return L"jam-сигнал";
-        case State::Backoff:      return L"случайная задержка";
-        case State::Done:         return L"кадр передан";
-        case State::Error:        return L"ошибка передачи";
-        case State::Cancelled:    return L"отменено";
-        }
-        return L"";
-    }
-
     Session::Session()
         : m_rng(static_cast<unsigned>(std::random_device{}()) ^
                 static_cast<unsigned>(std::chrono::steady_clock::now().time_since_epoch().count()))
@@ -44,23 +26,15 @@ namespace channel
         return std::uniform_int_distribution<int>(min, max)(m_rng);
     }
 
-    void Session::setState(State state)
-    {
-        m_state = state;
-        if (m_onState)
-            m_onState(state);
-    }
-
     void Session::waitFor(int ms)
     {
         m_wake = std::chrono::steady_clock::now() + std::chrono::milliseconds(ms);
     }
 
-    void Session::finish(State state)
+    void Session::finish()
     {
         m_running = false;
         m_phase = Phase::Finished;
-        setState(state);
     }
 
     void Session::start(std::vector<uint8_t> frame, const Config &config)
@@ -76,23 +50,18 @@ namespace channel
 
         if (m_frame.empty())
         {
-            m_result.success = true;
-            m_result.attempts = 1;
-            finish(State::Done);
+            finish();
             return;
         }
 
         // Без эмуляции моноканала кадр просто уходит в порт.
         if (!m_config.enabled)
         {
-            m_result.attempts = 1;
             m_phase = Phase::Send;
-            setState(State::Transmitting);
             return;
         }
 
         m_phase = Phase::Listen;
-        setState(State::Listening);
     }
 
     bool Session::tick()
@@ -107,8 +76,6 @@ namespace channel
         case Phase::Listen:
             if (roll(m_config.busyPercent))
             {
-                ++m_result.busyWaits;
-                setState(State::Busy);
                 waitFor(m_config.busyWaitMs);
                 m_phase = Phase::WaitBusy;
                 return true;
@@ -121,14 +88,12 @@ namespace channel
                 : -1;
             m_sent = 0;
             m_phase = Phase::Send;
-            setState(State::Transmitting);
             return true;
 
         case Phase::WaitBusy:
             if (now < m_wake)
                 return true;
             m_phase = Phase::Listen;
-            setState(State::Listening);
             return true;
 
         case Phase::Send:
@@ -142,45 +107,37 @@ namespace channel
             const int chunk = std::min(m_config.chunkBytes, limit - m_sent);
             if (chunk <= 0)
             {
-                m_result.success = true;
-                finish(State::Done);
+                finish();
                 return false;
             }
 
             if (!m_send || !m_send(m_frame.data() + m_sent, static_cast<size_t>(chunk)))
             {
-                m_result.mediumError = true;
-                finish(State::Error);
+                finish();
                 return false;
             }
 
             m_sent += chunk;
-            if (m_onProgress)
-                m_onProgress(m_sent, static_cast<int>(m_frame.size()));
 
             if (m_attemptCollision && m_sent > m_collisionAt)
             {
                 ++m_result.collisions;
-                setState(State::Collision);
                 if (m_onCollision)
                     m_onCollision(m_collisionAt, m_result.attempts);
 
-                // Jam-сигнал: им передатчик сообщает о коллизии.
-                setState(State::Jam);
                 if (m_config.jamBytes > 0)
                 {
                     std::vector<uint8_t> jam(static_cast<size_t>(m_config.jamBytes), m_config.jamValue);
                     if (!m_send || !m_send(jam.data(), jam.size()))
                     {
-                        m_result.mediumError = true;
-                        finish(State::Error);
+                        finish();
                         return false;
                     }
                 }
 
                 if (m_result.collisions >= m_config.maxAttempts)
                 {
-                    finish(State::Error);
+                    finish();
                     return false;
                 }
 
@@ -189,20 +146,15 @@ namespace channel
                 const int n = std::min(m_result.collisions, 10);
                 const int maxK = (1 << n) - 1;
                 const int delay = randomInt(0, maxK) * m_config.slotTimeMs;
-                m_result.backoffMs += delay;
 
                 waitFor(delay);
                 m_phase = Phase::WaitBackoff;
-                setState(State::Backoff);
-                if (m_onBackoff)
-                    m_onBackoff(delay);
                 return true;
             }
 
             if (m_sent >= static_cast<int>(m_frame.size()))
             {
-                m_result.success = true;
-                finish(State::Done);
+                finish();
                 return false;
             }
             return true;
@@ -212,7 +164,6 @@ namespace channel
             if (now < m_wake)
                 return true;
             m_phase = Phase::Listen;
-            setState(State::Listening);
             return true;
 
         case Phase::Finished:
@@ -226,7 +177,6 @@ namespace channel
     {
         if (!m_running)
             return;
-        m_result.cancelled = true;
-        finish(State::Cancelled);
+        finish();
     }
 }

@@ -483,8 +483,6 @@ namespace frame {
                        const Frame &sent, const StuffResult &sentStuffed, const ErrorInfo &err) {
         FrameView view = makeView(f, s);
 
-        view.hasErrorRow = err.applied;
-
         long markBit = err.applied ? (long)(16 + err.byteIndex * 8 + err.bitIndex) : (long)(1L << 30);
         buildStuffedRow(sent, sentStuffed, markBit, view.afterError, view.errorUnderline);
         return view;
