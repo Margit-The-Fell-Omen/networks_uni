@@ -74,7 +74,9 @@ namespace
     bool g_outputLocked = false;
 
     // Состояние, которое читает окно «Состояние».
+    // Звёздочки копятся по кадрам: внутри кадра слитно, между кадрами пробел.
     std::wstring g_stars;
+    bool g_frameHasCollisions = false;
     std::deque<frame::FrameView> g_pendingViews;
     COLORREF g_starsColor = RGB(128, 128, 128);
 }
@@ -109,8 +111,15 @@ static void SetLabel(HWND hwnd, const std::wstring& text)
 
 static void OnChannelCollision(int, int)
 {
-    if (!g_stars.empty())
-        g_stars += L' ';
+    // Первая коллизия кадра отделяет его группу от предыдущих.
+    // Остальные коллизии этого же кадра идут слитно: ***
+    if (!g_frameHasCollisions)
+    {
+        if (!g_stars.empty())
+            g_stars += L' ';
+        g_frameHasCollisions = true;
+    }
+
     g_stars += L'*';
 }
 
@@ -510,7 +519,9 @@ static void StartNextFrame()
     TxJob job = std::move(g_txQueue.front());
     g_txQueue.pop_front();
 
-    g_stars.clear();
+    // Звёздочки не очищаем: они копятся по кадрам.
+    // Если у нового кадра коллизий не будет, строка останется прежней.
+    g_frameHasCollisions = false;
     g_pendingViews.push_back(std::move(job.view));
 
     g_session.start(std::move(job.bytes), job.config);
@@ -878,7 +889,7 @@ static LRESULT CALLBACK StatusWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
 
         g_statusTx = CreateLabel(hwnd, L"Передано байт: 0", 16, 4, 300, 18);
 
-        CreateLabel(hwnd, L"Коллизии последнего кадра:",
+        CreateLabel(hwnd, L"Коллизии по кадрам:",
             16, 24, 230, 18);
 
         g_statusStars = CreateWindowExW(0, L"STATIC", L"—",
