@@ -2,6 +2,7 @@
 // Created by Михаил on 29.09.2026.
 //
 #include "frame.h"
+#include <algorithm>
 
  using namespace std;
 
@@ -67,8 +68,8 @@ namespace frame {
     //Сборка/разборка кадра
     std::vector<uint8_t> serializeBody(const Frame &f) {
         vector <uint8_t> bytes;
-        bytes.push_back(f.destination);
-        bytes.push_back(f.source);
+        bytes.push_back(f.messageStart);
+        bytes.push_back(f.framesLeft);
         bytes.insert(bytes.end(), f.data.begin(), f.data.end());
         bytes.push_back(f.fcs);
         for (size_t i = 0; i < RESERVED_LEN; i++) {
@@ -86,8 +87,8 @@ namespace frame {
         if (dataLen > MAX_DATA_LEN)
             return false;
 
-        f.destination = body[0];
-        f.source = body[1];
+        f.messageStart = body[0];
+        f.framesLeft = body[1];
         f.data.assign(body.begin() + 2, body.begin() + dataLen + 2);
         f.fcs = body[2 + dataLen];
         for (size_t i = 0; i < RESERVED_LEN; i++) {
@@ -95,6 +96,11 @@ namespace frame {
             if (f.reserved[i] != 0)   // резерв обязан быть нулевым, иначе кадр сбойный
                 return false;
         }
+
+        // Нули в конце поля данных — добивка до фиксированного размера, а не данные
+        while (!f.data.empty() && f.data.back() == 0)
+            f.data.pop_back();
+
         return true;
     }
 
@@ -152,43 +158,11 @@ namespace frame {
         return bitsToBytes(output);
     }
 
-    static long findFlag(const vector<uint8_t> &buf, size_t from) {
-        for (size_t i = from; i + FLAG_LEN <= buf.size(); i++) {
-            bool match = true;
-            for (size_t k = 0; k < FLAG_LEN; k++) {
-                if (buf[i + k] != FLAG[k]) {
-                    match = false;
-                    break;
-                }
-            }
-            if (match)
-                return (long)i;
-        }
-        return -1;
-    }
+    static constexpr size_t NOT_FOUND = static_cast<size_t>(-1);
 
-    // Конец кадра — 10 зарезервированных нулей. Возвращает позицию сразу за ними.
-    // Нули могут начаться раньше (например, с FCS = 0), поэтому берём конец всей
-    // нулевой последовательности: кадр заканчивается там, где она закончилась.
-    // Если буфер оборвался ровно на 10 нулях — ждём ещё байт: последовательность
-    // может продолжиться, и тогда кадр ещё не дослан.
-    static long findFrameEnd(const vector<uint8_t> &buf, size_t from) {
-        for (size_t i = from; i + RESERVED_LEN <= buf.size(); i++) {
-            if (buf[i] != 0)
-                continue;
-
-            size_t j = i;
-            while (j < buf.size() && buf[j] == 0)
-                j++;
-
-            if (j - i < RESERVED_LEN)
-                continue;
-            if (j == buf.size() && j - i == RESERVED_LEN)
-                return -1;
-
-            return (long)j;
-        }
-        return -1;
+    static size_t findFlag(const vector<uint8_t> &buf, size_t from) {
+        auto it = std::search(buf.begin() + from, buf.end(), FLAG, FLAG + FLAG_LEN);
+        return it == buf.end() ? NOT_FOUND : static_cast<size_t>(it - buf.begin());
     }
 
     vector<Frame> Receiver::feed(const uint8_t *p, size_t n) {
@@ -200,26 +174,29 @@ namespace frame {
 
     void Receiver::process(vector<Frame> &out) {
         while (true) {
-            long start = findFlag(m_buf, 0);
-            if (start < 0) {
+            const size_t start = findFlag(m_buf, 0);
+            if (start == NOT_FOUND) {
                 if (m_buf.size() > FLAG_LEN - 1)
                     m_buf.erase(m_buf.begin(), m_buf.end() - (FLAG_LEN - 1));
                 return;
             }
             m_buf.erase(m_buf.begin(), m_buf.begin() + start);  // мусор до флага
 
-            // Конец кадра ищем по 10 зарезервированным нулям, а не по следующему флагу
-            long endPos = findFrameEnd(m_buf, FLAG_LEN);
-            if (endPos < 0)
+            // Тело фиксированной длины: дестаффим всё, что есть, и берём первые BODY_LEN
+            vector<uint8_t> raw = destuff(m_buf.data() + FLAG_LEN, m_buf.size() - FLAG_LEN);
+            if (raw.size() < BODY_LEN)
                 return;                           // кадр ещё не пришёл целиком — ждём
-            size_t end = static_cast<size_t>(endPos);
 
-            vector<uint8_t> body = destuff(m_buf.data() + FLAG_LEN, end - FLAG_LEN);
+            vector<uint8_t> body(raw.begin(), raw.begin() + BODY_LEN);
+            const size_t frameLen = stuff(body).bytes.size();
+            if (m_buf.size() < frameLen)
+                return;
+
             Frame f;
             if (parseBody(body, f))
                 out.push_back(f);                    // сбойный кадр просто пропускаем
 
-            m_buf.erase(m_buf.begin(), m_buf.begin() + end);
+            m_buf.erase(m_buf.begin(), m_buf.begin() + frameLen);
             if (m_buf.empty())
                 return;
         }
@@ -228,7 +205,7 @@ namespace frame {
     static const size_t FIELD_COUNT = 5;
 
     static const wchar_t *FIELD_NAMES[FIELD_COUNT] = {
-        L"Флаг", L"Адрес назначения", L"Адрес источника", L"Данные", L"FCS"
+        L"Флаг", L"Начало сообщения", L"Осталось кадров", L"Данные", L"FCS"
     };
 
     constexpr size_t COLUMN_WIDTH[FIELD_COUNT] = { FLAG_LEN * 9 - 1, 16, 15, 17, 8 };
@@ -268,9 +245,9 @@ namespace frame {
 
         appendCentered(view.before, valueString(FLAG, FLAG_LEN), COLUMN_WIDTH[0]);
         view.before += L' ';
-        appendCentered(view.before, valueString(&f.destination, 1), COLUMN_WIDTH[1]);
+        appendCentered(view.before, valueString(&f.messageStart, 1), COLUMN_WIDTH[1]);
         view.before += L' ';
-        appendCentered(view.before, valueString(&f.source, 1), COLUMN_WIDTH[2]);
+        appendCentered(view.before, valueString(&f.framesLeft, 1), COLUMN_WIDTH[2]);
         view.before += L' ';
         appendCentered(view.before, valueString(f.data.data(), f.data.size()), COLUMN_WIDTH[3]);
         view.before += L' ';
