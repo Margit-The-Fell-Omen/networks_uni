@@ -1,0 +1,3 @@
+/home/ushki/networks_uni/build-mingw/CMakeFiles/serial_chat.dir
+/home/ushki/networks_uni/build-mingw/CMakeFiles/edit_cache.dir
+/home/ushki/networks_uni/build-mingw/CMakeFiles/rebuild_cache.dir

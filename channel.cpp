@@ -44,8 +44,6 @@ namespace channel
         m_config.chunkBytes = std::max(1, m_config.chunkBytes);
         m_result = Result{};
         m_sent = 0;
-        m_collisionAt = -1;
-        m_attemptCollision = false;
         m_running = true;
 
         if (m_frame.empty())
@@ -82,10 +80,6 @@ namespace channel
             }
 
             ++m_result.attempts;
-            m_attemptCollision = roll(m_config.collisionPercent);
-            m_collisionAt = m_attemptCollision
-                ? randomInt(0, static_cast<int>(m_frame.size()) - 1)
-                : -1;
             m_sent = 0;
             m_phase = Phase::Send;
             return true;
@@ -98,17 +92,28 @@ namespace channel
 
         case Phase::Send:
         {
-            // При коллизии "в отношении байта" передача обрывается
-            // на выбранном байте; номер байта передаётся в интерфейс.
-            int limit = static_cast<int>(m_frame.size());
-            if (m_attemptCollision && m_collisionAt >= 0)
-                limit = m_collisionAt + 1;
-
-            const int chunk = std::min(m_config.chunkBytes, limit - m_sent);
+            const int total = static_cast<int>(m_frame.size());
+            const int end = std::min(m_sent + m_config.chunkBytes, total);
+            const int chunk = end - m_sent;
             if (chunk <= 0)
             {
                 finish();
                 return false;
+            }
+
+            // Коллизия вычисляется для каждого байта, но передачу не прерывает:
+            // повреждённый байт отмечается в интерфейсе, кадр уходит целиком.
+            if (m_config.enabled)
+            {
+                for (int i = m_sent; i < end; ++i)
+                {
+                    if (roll(m_config.collisionPercent))
+                    {
+                        ++m_result.collisions;
+                        if (m_onCollision)
+                            m_onCollision(i, m_result.attempts);
+                    }
+                }
             }
 
             if (!m_send || !m_send(m_frame.data() + m_sent, static_cast<size_t>(chunk)))
@@ -119,40 +124,7 @@ namespace channel
 
             m_sent += chunk;
 
-            if (m_attemptCollision && m_sent > m_collisionAt)
-            {
-                ++m_result.collisions;
-                if (m_onCollision)
-                    m_onCollision(m_collisionAt, m_result.attempts);
-
-                if (m_config.jamBytes > 0)
-                {
-                    std::vector<uint8_t> jam(static_cast<size_t>(m_config.jamBytes), m_config.jamValue);
-                    if (!m_send || !m_send(jam.data(), jam.size()))
-                    {
-                        finish();
-                        return false;
-                    }
-                }
-
-                if (m_result.collisions >= m_config.maxAttempts)
-                {
-                    finish();
-                    return false;
-                }
-
-                // Стандартная двоичная экспоненциальная задержка:
-                // после n-й коллизии k = random(0 .. 2^n - 1), пауза k * slot.
-                const int n = std::min(m_result.collisions, 10);
-                const int maxK = (1 << n) - 1;
-                const int delay = randomInt(0, maxK) * m_config.slotTimeMs;
-
-                waitFor(delay);
-                m_phase = Phase::WaitBackoff;
-                return true;
-            }
-
-            if (m_sent >= static_cast<int>(m_frame.size()))
+            if (m_sent >= total)
             {
                 finish();
                 return false;

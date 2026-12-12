@@ -75,6 +75,7 @@ namespace
 
     // Состояние, которое читает окно «Состояние».
     std::wstring g_stars;
+    bool g_needFrameSeparator = false;
     std::deque<frame::FrameView> g_pendingViews;
     COLORREF g_starsColor = RGB(128, 128, 128);
 }
@@ -93,24 +94,32 @@ static HWND CreateLabel(HWND parent, const wchar_t* text, int x, int y, int w, i
     return ctl;
 }
 
-static void SetLabel(HWND hwnd, const std::wstring& text)
+static bool SetLabel(HWND hwnd, const std::wstring& text)
 {
     if (!hwnd)
-        return;
+        return false;
 
     const int len = GetWindowTextLengthW(hwnd);
     std::wstring current(static_cast<size_t>(len) + 1, L'\0');
     GetWindowTextW(hwnd, current.data(), len + 1);
     current.resize(static_cast<size_t>(len));
 
-    if (current != text)
-        SetWindowTextW(hwnd, text.c_str());
+    if (current == text)
+        return false;
+
+    SetWindowTextW(hwnd, text.c_str());
+    return true;
 }
 
 static void OnChannelCollision(int, int)
 {
-    if (!g_stars.empty())
-        g_stars += L' ';
+    // Коллизии одного кадра идут подряд, а разные кадры отделяются пробелом.
+    if (g_needFrameSeparator)
+    {
+        if (!g_stars.empty())
+            g_stars += L' ';
+        g_needFrameSeparator = false;
+    }
     g_stars += L'*';
 }
 
@@ -477,7 +486,14 @@ static void RefreshStatus()
 
     if (g_statusStars)
     {
-        SetLabel(g_statusStars, g_stars.empty() ? L"—" : g_stars);
+        const std::wstring text = g_stars.empty() ? L"—" : g_stars;
+        if (SetLabel(g_statusStars, text))
+        {
+            // Строка сама прокручивается к свежим коллизиям, без полосы.
+            const int end = static_cast<int>(text.size());
+            SendMessageW(g_statusStars, EM_SETSEL, end, end);
+            SendMessageW(g_statusStars, EM_SCROLLCARET, 0, 0);
+        }
 
         const COLORREF color = g_stars.empty() ? RGB(128, 128, 128) : RGB(200, 0, 0);
         if (color != g_starsColor)
@@ -510,7 +526,9 @@ static void StartNextFrame()
     TxJob job = std::move(g_txQueue.front());
     g_txQueue.pop_front();
 
-    g_stars.clear();
+    // Линия коллизий не сбрасывается между кадрами: каждый кадр начинает
+    // новую группу, которая при первой коллизии отделяется пробелом.
+    g_needFrameSeparator = true;
     g_pendingViews.push_back(std::move(job.view));
 
     g_session.start(std::move(job.bytes), job.config);
@@ -686,6 +704,8 @@ static LRESULT CALLBACK ControlWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
                 g_receiver = frame::Receiver();
                 g_pendingText.clear();
                 g_txQueue.clear();
+                g_stars.clear();
+                g_needFrameSeparator = false;
 
                 // Номер порта и скорость выбираются один раз при инициализации.
                 EnableWindow(g_comboPort, FALSE);
@@ -881,8 +901,8 @@ static LRESULT CALLBACK StatusWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
         CreateLabel(hwnd, L"Коллизии последнего кадра:",
             16, 24, 230, 18);
 
-        g_statusStars = CreateWindowExW(0, L"STATIC", L"—",
-            WS_CHILD | WS_VISIBLE | SS_LEFT,
+        g_statusStars = CreateWindowExW(0, L"EDIT", L"—",
+            WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL | ES_READONLY,
             250, 22, rc.right - 266, 24, hwnd, nullptr, nullptr, nullptr);
         SendMessageW(g_statusStars, WM_SETFONT,
             reinterpret_cast<WPARAM>(g_boldFont ? g_boldFont : g_font), TRUE);

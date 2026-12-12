@@ -25,7 +25,10 @@ if(MSVC)
     # встраивает второй манифест с тем же идентификатором.
     target_link_options(serial_chat PRIVATE /MANIFEST:NO)
 else()
+    # Самодостаточный exe: libstdc++/libgcc вшиваются в бинарник,
+    # чтобы он запускался без DLL MinGW (в том числе под Wine).
     target_compile_options(serial_chat PRIVATE -O2 -s)
+    target_link_options(serial_chat PRIVATE -static -static-libgcc -static-libstdc++)
 endif()
 
 target_link_libraries(serial_chat PRIVATE user32 gdi32 advapi32)

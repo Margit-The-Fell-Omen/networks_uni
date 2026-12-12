@@ -75,8 +75,6 @@ namespace channel
         bool m_running = false;
 
         int m_sent = 0;
-        int m_collisionAt = -1;
-        bool m_attemptCollision = false;
         std::chrono::steady_clock::time_point m_wake;
 
         std::mt19937 m_rng;

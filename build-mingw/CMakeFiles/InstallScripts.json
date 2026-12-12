@@ -1,0 +1,7 @@
+{
+	"InstallScripts" : 
+	[
+		"/home/ushki/networks_uni/build-mingw/cmake_install.cmake"
+	],
+	"Parallel" : false
+}
