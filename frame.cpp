@@ -321,9 +321,10 @@ namespace frame {
             }
 
             // Сбойный кадр (обрыв при коллизии): если внутри уже есть флаг
-            // следующей попытки, начинаем разбор заново с него.
+            // следующей попытки, начинаем разбор заново с него. Флаг может
+            // оказаться дальше frameLen, если кадр оборвался в конце.
             const size_t retry = findFlag(m_buf, FLAG_LEN);
-            if (retry != NOT_FOUND && retry < frameLen) {
+            if (retry != NOT_FOUND) {
                 m_buf.erase(m_buf.begin(), m_buf.begin() + retry);
                 continue;
             }

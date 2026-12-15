@@ -61,12 +61,13 @@ namespace channel
         bool running() const { return m_running; }
 
     private:
-        enum class Phase { Idle, Listen, WaitBusy, Send, WaitBackoff, Finished };
+        enum class Phase { Idle, Listen, WaitBusy, Send, Jam, WaitBackoff, Finished };
 
         bool roll(int percent);
         int randomInt(int min, int max);
         void waitFor(int ms);
         void finish();
+        void scheduleRetry();
 
         std::vector<uint8_t> m_frame;
         Config m_config;
@@ -75,6 +76,8 @@ namespace channel
         bool m_running = false;
 
         int m_sent = 0;
+        bool m_collision = false;
+        int m_collisionAt = 0;
         std::chrono::steady_clock::time_point m_wake;
 
         std::mt19937 m_rng;

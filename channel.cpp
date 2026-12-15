@@ -37,6 +37,23 @@ namespace channel
         m_phase = Phase::Finished;
     }
 
+    void Session::scheduleRetry()
+    {
+        if (m_result.collisions >= m_config.maxAttempts)
+        {
+            finish();
+            return;
+        }
+
+        // Стандартная двоичная экспоненциальная пауза:
+        // после n-й коллизии k = random(0 .. 2^n - 1), задержка k * слот.
+        const int n = std::min(m_result.collisions, 10);
+        const int maxK = (1 << n) - 1;
+        const int k = randomInt(0, maxK);
+        waitFor(k * m_config.slotTimeMs);
+        m_phase = Phase::WaitBackoff;
+    }
+
     void Session::start(std::vector<uint8_t> frame, const Config &config)
     {
         m_frame = std::move(frame);
@@ -44,6 +61,8 @@ namespace channel
         m_config.chunkBytes = std::max(1, m_config.chunkBytes);
         m_result = Result{};
         m_sent = 0;
+        m_collision = false;
+        m_collisionAt = 0;
         m_running = true;
 
         if (m_frame.empty())
@@ -81,6 +100,16 @@ namespace channel
 
             ++m_result.attempts;
             m_sent = 0;
+            m_collision = false;
+            m_collisionAt = 0;
+            // Коллизия разыгрывается на попытку передачи кадра, а затем
+            // привязывается к конкретному байту (вариант 1: коллизия
+            // рассматривается в отношении отдельного байта).
+            if (roll(m_config.collisionPercent) && !m_frame.empty())
+            {
+                m_collision = true;
+                m_collisionAt = randomInt(0, static_cast<int>(m_frame.size()) - 1);
+            }
             m_phase = Phase::Send;
             return true;
 
@@ -93,36 +122,37 @@ namespace channel
         case Phase::Send:
         {
             const int total = static_cast<int>(m_frame.size());
-            const int end = std::min(m_sent + m_config.chunkBytes, total);
-            const int chunk = end - m_sent;
-            if (chunk <= 0)
+            int end = std::min(m_sent + m_config.chunkBytes, total);
+            if (end <= m_sent)
             {
                 finish();
                 return false;
             }
 
-            // Коллизия вычисляется для каждого байта, но передачу не прерывает:
-            // повреждённый байт отмечается в интерфейсе, кадр уходит целиком.
-            if (m_config.enabled)
-            {
-                for (int i = m_sent; i < end; ++i)
-                {
-                    if (roll(m_config.collisionPercent))
-                    {
-                        ++m_result.collisions;
-                        if (m_onCollision)
-                            m_onCollision(i, m_result.attempts);
-                    }
-                }
-            }
+            // Коллизия происходит на выбранном байте: отправляем часть
+            // порции до него включительно и обрываем передачу.
+            const bool hit = m_collision && m_collisionAt >= m_sent && m_collisionAt < end;
+            if (hit)
+                end = m_collisionAt + 1;
 
+            const int chunk = end - m_sent;
             if (!m_send || !m_send(m_frame.data() + m_sent, static_cast<size_t>(chunk)))
             {
                 finish();
                 return false;
             }
 
-            m_sent += chunk;
+            m_sent = end;
+
+            if (hit)
+            {
+                ++m_result.collisions;
+                if (m_onCollision)
+                    m_onCollision(m_collisionAt, m_result.attempts);
+                m_collision = false;
+                m_phase = Phase::Jam;
+                return true;
+            }
 
             if (m_sent >= total)
             {
@@ -130,6 +160,20 @@ namespace channel
                 return false;
             }
             return true;
+        }
+
+        case Phase::Jam:
+        {
+            const int jamBytes = std::max(1, m_config.jamBytes);
+            const std::vector<uint8_t> jam(static_cast<size_t>(jamBytes), m_config.jamValue);
+            if (!m_send || !m_send(jam.data(), jam.size()))
+            {
+                finish();
+                return false;
+            }
+
+            scheduleRetry();
+            return m_running;
         }
 
         case Phase::WaitBackoff:
