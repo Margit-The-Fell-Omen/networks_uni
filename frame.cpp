@@ -240,10 +240,7 @@ namespace frame {
 
     static constexpr size_t NOT_FOUND = static_cast<size_t>(-1);
 
-    // Jam-сигнал — серия одинаковых байт (вариант 1: 4 байта 0xFF).
-    // В корректном кадре такая серия не встречается: данные — UTF-8,
-    // служебные поля короткие, резерв нулевой. Поэтому серия трактуется
-    // приёмником как обнаруженная коллизия.
+    // Jam-сигнал — серия из JAM_BYTES байт JAM_VALUE (вариант 1: 4 байта 0xFF).
     static size_t findJam(const vector<uint8_t> &buf, size_t &runLen) {
         runLen = 0;
         const size_t jamLen = static_cast<size_t>(channel::JAM_BYTES);
@@ -257,7 +254,6 @@ namespace frame {
             }
             if (!match)
                 continue;
-
             size_t end = i + jamLen;
             while (end < buf.size() && buf[end] == channel::JAM_VALUE)
                 end++;
@@ -288,24 +284,6 @@ namespace frame {
     {
     }
 
-    void Receiver::registerCollision() {
-        ++m_collisions;
-
-        // Стандартная двоичная экспоненциальная пауза:
-        // после n-й коллизии k = random(0 .. 2^n - 1), задержка k * слот.
-        const int n = std::min(m_collisions, 10);
-        const int maxK = (1 << n) - 1;
-        const int k = std::uniform_int_distribution<int>(0, maxK)(m_rng);
-        const int delayMs = k * channel::SLOT_TIME_MS;
-
-        m_backoffUntil = std::chrono::steady_clock::now() +
-                         std::chrono::milliseconds(delayMs);
-        m_backoffActive = true;
-
-        if (m_onCollision)
-            m_onCollision(m_collisions, delayMs);
-    }
-
     vector<Frame> Receiver::feed(const uint8_t *p, size_t n) {
         m_buf.insert(m_buf.end(), p, p + n);
         m_lastByte = std::chrono::steady_clock::now();
@@ -319,15 +297,6 @@ namespace frame {
         if (m_buf.empty())
             return out;
 
-        if (m_backoffActive) {
-            if (std::chrono::steady_clock::now() < m_backoffUntil)
-                return out;                  // приёмник выдерживает случайную задержку
-
-            process(out, false);             // задержка истекла — обрабатываем накопленное
-            if (!out.empty() || m_buf.empty())
-                return out;
-        }
-
         const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
             std::chrono::steady_clock::now() - m_lastByte).count();
         if (elapsed < timeoutMs)
@@ -338,58 +307,53 @@ namespace frame {
     }
 
     void Receiver::process(vector<Frame> &out, bool isFinal) {
+        auto detectCollision = [&](size_t limit) -> bool {
+            size_t jamLen = 0;
+            const size_t jam = findJam(m_buf, jamLen);
+            if (jam == NOT_FOUND || jam >= limit)
+                return false;
+
+            m_buf.erase(m_buf.begin(), m_buf.begin() + jam + jamLen);
+            ++m_collisions;
+            const int n = std::min(m_collisions, 10);
+            const int k = std::uniform_int_distribution<int>(0, (1 << n) - 1)(m_rng);
+            const int delayMs = k * channel::SLOT_TIME_MS;
+            m_backoffUntil = std::chrono::steady_clock::now() +
+                             std::chrono::milliseconds(delayMs);
+            m_backoffActive = true;
+            if (m_onCollision)
+                m_onCollision(m_collisions, delayMs);
+            return true;
+        };
+
         while (true) {
             if (m_backoffActive) {
                 if (std::chrono::steady_clock::now() < m_backoffUntil)
-                    return;                  // байты копятся в буфере до конца задержки
-
-                m_backoffActive = false;     // задержка истекла — снова прослушиваем канал
+                    return;                  // выжидаем случайную задержку
+                m_backoffActive = false;
             }
 
             const size_t start = findFlag(m_buf, 0);
-            size_t jamLen = 0;
-            const size_t jam = findJam(m_buf, jamLen);
-
             if (start == NOT_FOUND) {
-                if (jam != NOT_FOUND) {
-                    // Jam без целого флага перед ним: коллизия оборвала даже флаг
-                    m_buf.erase(m_buf.begin(), m_buf.begin() + jam + jamLen);
-                    registerCollision();
+                if (detectCollision(m_buf.size()))
                     continue;
-                }
-                if (isFinal) {
+                if (isFinal)
                     m_buf.clear();           // данных больше не будет — мусор выбрасываем
-                    m_collisions = 0;
-                }
                 else if (m_buf.size() > FLAG_LEN - 1)
                     m_buf.erase(m_buf.begin(), m_buf.end() - (FLAG_LEN - 1));
                 return;
             }
-
-            if (jam != NOT_FOUND && jam < start) {
-                // Jam среди мусора до следующего флага: оборванный кадр
-                m_buf.erase(m_buf.begin(), m_buf.begin() + jam + jamLen);
-                registerCollision();
-                continue;
-            }
-
-            if (start > 0)
-                m_buf.erase(m_buf.begin(), m_buf.begin() + start);  // мусор до флага
+            if (start > 0 && detectCollision(start))
+                continue;                    // jam среди мусора до флага
+            m_buf.erase(m_buf.begin(), m_buf.begin() + start);  // мусор до флага
 
             // Тело фиксированной длины: дестаффим всё, что есть, и берём первые BODY_LEN
             vector<uint8_t> raw = destuff(m_buf.data() + FLAG_LEN, m_buf.size() - FLAG_LEN);
             if (raw.size() < BODY_LEN) {
-                jamLen = 0;
-                const size_t jamInFrame = findJam(m_buf, jamLen);
-                if (jamInFrame != NOT_FOUND) {
-                    m_buf.erase(m_buf.begin(), m_buf.begin() + jamInFrame + jamLen);
-                    registerCollision();
+                if (detectCollision(m_buf.size()))
                     continue;
-                }
-                if (isFinal) {
+                if (isFinal)
                     m_buf.clear();           // кадр так и не дослан
-                    m_collisions = 0;
-                }
                 return;                      // кадр ещё не пришёл целиком — ждём
             }
 
@@ -398,13 +362,8 @@ namespace frame {
             // Стаффинг детерминирован, поэтому его длина даёт размер кадра
             const size_t frameLen = stuff(body).bytes.size();
             if (m_buf.size() < frameLen) {
-                jamLen = 0;
-                const size_t jamInFrame = findJam(m_buf, jamLen);
-                if (jamInFrame != NOT_FOUND) {
-                    m_buf.erase(m_buf.begin(), m_buf.begin() + jamInFrame + jamLen);
-                    registerCollision();
+                if (detectCollision(m_buf.size()))
                     continue;
-                }
                 return;
             }
 
@@ -421,24 +380,16 @@ namespace frame {
             if (ok) {
                 out.push_back(f);
                 m_buf.erase(m_buf.begin(), m_buf.begin() + frameLen);
-                m_collisions = 0;            // кадр принят — счётчик коллизий нового кадра
+                m_collisions = 0;
                 if (m_buf.empty())
                     return;
                 continue;
             }
 
-            // Кадр не разобрался или не прошёл FCS. Если это обрыв при
-            // коллизии, внутри буфера есть jam-сигнал — фиксируем коллизию
-            // и запускаем случайную задержку.
-            jamLen = 0;
-            const size_t jamInFrame = findJam(m_buf, jamLen);
-            if (jamInFrame != NOT_FOUND) {
-                m_buf.erase(m_buf.begin(), m_buf.begin() + jamInFrame + jamLen);
-                registerCollision();
+            if (detectCollision(m_buf.size()))
                 continue;
-            }
 
-            // Сбойный кадр без jam: если внутри уже есть флаг
+            // Сбойный кадр: если внутри уже есть флаг
             // следующей попытки, начинаем разбор заново с него. Флаг может
             // оказаться дальше frameLen, если кадр оборвался в конце.
             const size_t retry = findFlag(m_buf, FLAG_LEN);

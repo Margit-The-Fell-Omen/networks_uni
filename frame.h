@@ -100,16 +100,14 @@ namespace frame
                        const Frame &sent, const StuffResult &sentStuffed, const ErrorInfo &err);
 
     // Сборщик кадров на приёмной стороне.
-    // Кроме разбора кадров выполняет упрощённый CSMA/CD:
-    // прослушивание канала (поиск флага), обнаружение коллизии по jam-сигналу
-    // и случайную экспоненциальную задержку перед повторным прослушиванием.
+    // Выполняет упрощённый CSMA/CD: прослушивание, обнаружение коллизии
+    // по jam-сигналу и случайную экспоненциальную задержку.
     class Receiver
     {
     public:
         using CollisionFn = std::function<void(int attempt, int delayMs)>;
 
         Receiver();
-
         void setOnCollision(CollisionFn fn) { m_onCollision = std::move(fn); }
 
         // Возвращает принятые кадры
@@ -127,7 +125,6 @@ namespace frame
         std::mt19937 m_rng;
         CollisionFn m_onCollision;
         void process(std::vector<Frame> &out, bool isFinal);
-        void registerCollision();
     };
 }
 
