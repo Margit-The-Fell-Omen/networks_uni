@@ -123,6 +123,22 @@ static void OnChannelCollision(int, int)
     g_stars += L'*';
 }
 
+static void OnReceiverCollision(int attempt)
+{
+    // Коллизии принимаемого кадра: каждая новая попытка (attempt == 1)
+    // отделяется от предыдущего кадра пробелом.
+    if (attempt == 1 && !g_stars.empty())
+        g_stars += L' ';
+    g_stars += L'*';
+}
+
+static void BindReceiverCallbacks()
+{
+    g_receiver.setOnCollision([](int attempt, int) {
+        OnReceiverCollision(attempt);
+        });
+}
+
 static int AliveCount()
 {
     int n = 0;
@@ -702,6 +718,7 @@ static LRESULT CALLBACK ControlWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
 
                 g_currentBaud = baud;
                 g_receiver = frame::Receiver();
+                BindReceiverCallbacks();
                 g_pendingText.clear();
                 g_txQueue.clear();
                 g_stars.clear();
@@ -1030,6 +1047,7 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow)
     g_session.setOnCollision([](int byteIndex, int attempt) {
         OnChannelCollision(byteIndex, attempt);
         });
+    BindReceiverCallbacks();
 
     int x = 40;
     const DWORD WindowStyle = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;

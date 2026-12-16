@@ -6,7 +6,10 @@
 #include <cstdint>
 #include <cstddef>
 #include <chrono>
+#include <functional>
+#include <random>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace frame
@@ -96,10 +99,19 @@ namespace frame
     FrameView makeView(const Frame &f, const StuffResult &s,
                        const Frame &sent, const StuffResult &sentStuffed, const ErrorInfo &err);
 
-    // Сборщик кадров на приёмной стороне
+    // Сборщик кадров на приёмной стороне.
+    // Кроме разбора кадров выполняет упрощённый CSMA/CD:
+    // прослушивание канала (поиск флага), обнаружение коллизии по jam-сигналу
+    // и случайную экспоненциальную задержку перед повторным прослушиванием.
     class Receiver
     {
     public:
+        using CollisionFn = std::function<void(int attempt, int delayMs)>;
+
+        Receiver();
+
+        void setOnCollision(CollisionFn fn) { m_onCollision = std::move(fn); }
+
         // Возвращает принятые кадры
         std::vector<Frame> feed(const uint8_t *p, size_t n);
         // Отдаёт последний кадр, если с приёма последнего байта прошло >= timeoutMs.
@@ -109,7 +121,13 @@ namespace frame
     private:
         std::vector<uint8_t> m_buf;
         std::chrono::steady_clock::time_point m_lastByte;
+        std::chrono::steady_clock::time_point m_backoffUntil;
+        bool m_backoffActive = false;
+        int m_collisions = 0;
+        std::mt19937 m_rng;
+        CollisionFn m_onCollision;
         void process(std::vector<Frame> &out, bool isFinal);
+        void registerCollision();
     };
 }
 
