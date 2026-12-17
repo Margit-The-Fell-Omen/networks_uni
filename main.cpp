@@ -1330,7 +1330,6 @@ static LRESULT CALLBACK OutputWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
             ES_READONLY | ES_AUTOVSCROLL,
             12, 40, 460, 268, hwnd, nullptr, nullptr, nullptr);
         SetFont(g_outputEdit);
-        SetTimer(hwnd, 1, 20, nullptr);   // проверка таймаута последнего кадра
         return 0;
     }
 
@@ -1340,13 +1339,6 @@ static LRESULT CALLBACK OutputWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
         HandleReceivedFrames(frames);
         return 0;
     }
-
-    case WM_TIMER:
-        if (wParam == 1) {
-            std::vector<frame::Frame> frames = g_receiver.flush(120);
-            HandleReceivedFrames(frames);
-        }
-        return 0;
 
     case WM_INITMENUPOPUP:
         if (lParam == 0) {
@@ -1363,7 +1355,6 @@ static LRESULT CALLBACK OutputWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
         return 0;
 
     case WM_DESTROY:
-        KillTimer(hwnd, 1);
         if (hwnd == g_outputWnd) g_outputWnd = nullptr;
         if (g_inputWnd && !IsLastRemaining())
             g_inputLocked = true;

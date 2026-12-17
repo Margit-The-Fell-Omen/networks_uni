@@ -2,6 +2,7 @@
 // Created by Михаил on 29.09.2026.
 //
 #include "frame.h"
+#include "channel.h"
 #include <algorithm>
 #include <chrono>
 #include <random>
@@ -248,6 +249,13 @@ namespace frame {
 
     static constexpr size_t NOT_FOUND = static_cast<size_t>(-1);
 
+    // Jam-сигнал — серия из JAM_BYTES байт JAM_VALUE (вариант 1: 1 байт 0x10).
+    static size_t findJam(const vector<uint8_t> &buf) {
+        auto it = std::search_n(buf.begin(), buf.end(),
+                                static_cast<size_t>(channel::JAM_BYTES), channel::JAM_VALUE);
+        return it == buf.end() ? NOT_FOUND : static_cast<size_t>(it - buf.begin());
+    }
+
     static size_t findFlag(const vector<uint8_t> &buf, size_t from) {
         for (size_t i = from; i + FLAG_LEN <= buf.size(); i++) {
             bool match = true;
@@ -265,43 +273,39 @@ namespace frame {
 
     vector<Frame> Receiver::feed(const uint8_t *p, size_t n) {
         m_buf.insert(m_buf.end(), p, p + n);
-        m_lastByte = std::chrono::steady_clock::now();
         vector<Frame> out;
-        process(out, false);
+        process(out);
         return out;
     }
 
-    vector<Frame> Receiver::flush(int timeoutMs) {
-        vector<Frame> out;
-        if (m_buf.empty())
-            return out;
+    void Receiver::process(vector<Frame> &out) {
+        auto detectCollision = [&](size_t limit) -> bool {
+            const size_t jam = findJam(m_buf);
+            if (jam == NOT_FOUND || jam >= limit)
+                return false;
 
-        const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
-            std::chrono::steady_clock::now() - m_lastByte).count();
-        if (elapsed < timeoutMs)
-            return out;
+            m_buf.erase(m_buf.begin(), m_buf.begin() + jam + channel::JAM_BYTES);
+            return true;
+        };
 
-        process(out, true);
-        return out;
-    }
-
-    void Receiver::process(vector<Frame> &out, bool isFinal) {
         while (true) {
             const size_t start = findFlag(m_buf, 0);
             if (start == NOT_FOUND) {
-                if (isFinal)
-                    m_buf.clear();           // данных больше не будет — мусор выбрасываем
-                else if (m_buf.size() > FLAG_LEN - 1)
+                if (detectCollision(m_buf.size()))
+                    continue;
+                if (m_buf.size() > FLAG_LEN - 1)
                     m_buf.erase(m_buf.begin(), m_buf.end() - (FLAG_LEN - 1));
                 return;
             }
+            if (start > 0 && detectCollision(start))
+                continue;                    // jam среди мусора до флага
             m_buf.erase(m_buf.begin(), m_buf.begin() + start);  // мусор до флага
 
             // Тело фиксированной длины: дестаффим всё, что есть, и берём первые BODY_LEN
             vector<uint8_t> raw = destuff(m_buf.data() + FLAG_LEN, m_buf.size() - FLAG_LEN);
             if (raw.size() < BODY_LEN) {
-                if (isFinal)
-                    m_buf.clear();           // кадр так и не дослан
+                if (detectCollision(m_buf.size()))
+                    continue;
                 return;                      // кадр ещё не пришёл целиком — ждём
             }
 
@@ -309,8 +313,11 @@ namespace frame {
 
             // Стаффинг детерминирован, поэтому его длина даёт размер кадра
             const size_t frameLen = stuff(body).bytes.size();
-            if (m_buf.size() < frameLen)
+            if (m_buf.size() < frameLen) {
+                if (detectCollision(m_buf.size()))
+                    continue;
                 return;
+            }
 
             Frame f;
             bool ok = parseBody(body, f);
@@ -330,7 +337,10 @@ namespace frame {
                 continue;
             }
 
-            // Сбойный кадр (обрыв при коллизии): если внутри уже есть флаг
+            if (detectCollision(m_buf.size()))
+                continue;
+
+            // Сбойный кадр: если внутри уже есть флаг
             // следующей попытки, начинаем разбор заново с него.
             const size_t retry = findFlag(m_buf, FLAG_LEN);
             if (retry != NOT_FOUND && retry < frameLen) {
