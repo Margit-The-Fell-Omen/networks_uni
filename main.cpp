@@ -7,6 +7,7 @@
 #include <deque>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include "serial.h"
@@ -90,9 +91,6 @@ namespace
 
     frame::Receiver g_receiver;
 
-    const COLORREF kTxColor = RGB(0, 0, 0);
-    const COLORREF kRxColor = RGB(0, 0, 200);
-
     WNDPROC g_oldInputEditProc = nullptr;
     HFONT g_font = nullptr;
     HFONT g_boldFont = nullptr;
@@ -124,7 +122,7 @@ namespace
     };
     std::deque<PendingFrameView> g_pendingViews;
     std::unordered_map<uint64_t, FrameTextRange> g_frameRanges;
-    std::unordered_map<uint64_t, COLORREF> g_pendingFrameMarks;
+    std::unordered_set<uint64_t> g_pendingFrameMarks;
     uint64_t g_nextFrameTag = 1;
 
     COLORREF g_stateColor = RGB(0, 0, 0);
@@ -472,7 +470,7 @@ static void FitFrameHeaderFont(HWND header, const std::wstring& text)
 }
 
 static void AppendRichText(HWND edit, const std::wstring& text, const std::vector<bool>& underline,
-                           COLORREF color, bool keepAtStart = false)
+                           bool keepAtStart = false)
 {
     if (!edit)
         return;
@@ -490,9 +488,8 @@ static void AppendRichText(HWND edit, const std::wstring& text, const std::vecto
 
         CHARFORMATW cf = {};
         cf.cbSize = sizeof(cf);
-        cf.dwMask = CFM_UNDERLINE | CFM_COLOR;
+        cf.dwMask = CFM_UNDERLINE;
         cf.dwEffects = u ? CFE_UNDERLINE : 0;
-        cf.crTextColor = color;
         SendMessageW(edit, EM_SETCHARFORMAT, SCF_SELECTION, reinterpret_cast<LPARAM>(&cf));
 
         std::wstring run = text.substr(i, j - i);
@@ -590,7 +587,7 @@ static void AppendTcpLog(const std::wstring& text)
     AppendToEdit(g_statusTcpLog, line.c_str());
 }
 
-static void AppendTxFrameView(HWND view, const frame::FrameView& fv, COLORREF color)
+static void AppendTxFrameView(HWND view, const frame::FrameView& fv)
 {
     std::wstring text;
     std::vector<bool> mask;
@@ -612,10 +609,10 @@ static void AppendTxFrameView(HWND view, const frame::FrameView& fv, COLORREF co
         mask.push_back(false);
     }
 
-    AppendRichText(view, text, mask, color);
+    AppendRichText(view, text, mask);
 }
 
-static void AppendRxFrameView(HWND view, const frame::FrameView& fv, COLORREF color)
+static void AppendRxFrameView(HWND view, const frame::FrameView& fv)
 {
     std::wstring text;
     std::vector<bool> mask;
@@ -637,7 +634,7 @@ static void AppendRxFrameView(HWND view, const frame::FrameView& fv, COLORREF co
     mask.push_back(false);
     mask.push_back(false);
 
-    AppendRichText(view, text, mask, color);
+    AppendRichText(view, text, mask);
 }
 
 // Возвращает конец текста в системе координат EM_SETSEL/EM_EXGETSEL.
@@ -655,9 +652,8 @@ static int FrameViewEnd(HWND view)
     return static_cast<int>(cr.cpMax);
 }
 
-// Подчёркивает готовый блок кадра в окне «Состояние». Цвет:
-// потерян — красный, переставлен — фиолетовый.
-static void ApplyFrameUnderline(int start, int end, COLORREF color)
+// Подчёркивает готовый блок кадра в окне «Состояние» (потерян/переставлен).
+static void ApplyFrameUnderline(int start, int end)
 {
     if (!g_statusView)
         return;
@@ -671,9 +667,8 @@ static void ApplyFrameUnderline(int start, int end, COLORREF color)
 
     CHARFORMATW cf = {};
     cf.cbSize = sizeof(cf);
-    cf.dwMask = CFM_UNDERLINE | CFM_COLOR;
+    cf.dwMask = CFM_UNDERLINE;
     cf.dwEffects = CFE_UNDERLINE;
-    cf.crTextColor = color;
     SendMessageW(g_statusView, EM_SETCHARFORMAT, SCF_SELECTION,
         reinterpret_cast<LPARAM>(&cf));
 
@@ -683,7 +678,7 @@ static void ApplyFrameUnderline(int start, int end, COLORREF color)
     SendMessageW(g_statusView, WM_VSCROLL, SB_BOTTOM, 0);
 }
 
-static void MarkFrame(uint64_t tag, COLORREF color)
+static void MarkFrame(uint64_t tag)
 {
     if (tag == 0)
         return;
@@ -692,13 +687,13 @@ static void MarkFrame(uint64_t tag, COLORREF color)
     if (it == g_frameRanges.end())
     {
         // Кадр ещё не выведен в окно состояния — запомним пометку.
-        g_pendingFrameMarks[tag] = color;
+        g_pendingFrameMarks.insert(tag);
         return;
     }
 
     const FrameTextRange range = it->second;
     g_frameRanges.erase(it);
-    ApplyFrameUnderline(range.start, range.end, color);
+    ApplyFrameUnderline(range.start, range.end);
 }
 
 static void SendFrameData(const std::vector<uint8_t>& data)
@@ -716,9 +711,6 @@ static void SendFrameData(const std::vector<uint8_t>& data)
     if (g_errorsEnabled)
         err = frame::injectError(sent, frame::ERROR_PERCENT);
 
-    frame::Frame view = f;                            // в окно состояния — без добивки
-    frame::Frame viewSent = sent;
-
     // Добивка до фиксированного поля данных выполняется в serializeBody().
 
     frame::StuffResult clean = frame::stuff(frame::serializeBody(f));
@@ -726,13 +718,15 @@ static void SendFrameData(const std::vector<uint8_t>& data)
 
     TxJob job;
     job.bytes = s.bytes;
-    {
+    if (!data.empty()) {
+        frame::Frame view = f;                        // в окно состояния — без добивки
+        frame::Frame viewSent = sent;
         frame::StuffResult viewClean = frame::stuff(frame::serializeBody(view));
         frame::StuffResult viewS = err.applied ? frame::stuff(frame::serializeBody(viewSent))
                                                : viewClean;
         job.view = frame::makeView(view, viewClean, viewSent, viewS, err);
+        job.hasView = true;
     }
-    job.hasView = true;
     job.config.enabled = g_multiAccessEnabled;
     // Порция зависит от скорости порта, чтобы окно не замирало на медленном канале.
     job.config.chunkBytes = std::max(1, std::min(16, static_cast<int>(g_currentBaud / 1000)));
@@ -751,24 +745,30 @@ static void SendTcpSegment(const tcp::Segment& segment)
     f.data = segment.data;
     crc::setFCS(f);                                   // FCS по-прежнему только по данным
 
-    frame::Frame view = f;                            // в окно состояния — без добивки
-
     frame::StuffResult stuffed = frame::stuff(frame::serializeBody(f));
-    frame::StuffResult viewStuffed = frame::stuff(frame::serializeBody(view));
 
     TxJob job;
     job.bytes = std::move(stuffed.bytes);
-    job.view = frame::makeView(view, viewStuffed);
-    job.hasView = true;
     job.config.enabled = false;                       // при TCP эмуляция моноканала выключена
     job.config.chunkBytes = std::max(1, std::min(16, static_cast<int>(g_currentBaud / 1000)));
+
+    // В окно состояния выводим только кадры с данными (не SYN/ACK/FIN).
+    if (!segment.data.empty()) {
+        frame::Frame view = f;                        // в окно состояния — без добивки
+        frame::StuffResult viewStuffed = frame::stuff(frame::serializeBody(view));
+        job.view = frame::makeView(view, viewStuffed);
+        job.hasView = true;
+    }
 
     if (g_linkEnabled) {
         // Эмулятор хранит только байты, поэтому кадр показываем сразу,
         // а не после задержки/потери. Метка связывает кадр с событием СПД.
-        const uint64_t tag = g_nextFrameTag++;
-        g_pendingViews.push_back({std::move(job.view), tag});
-        job.hasView = false;
+        uint64_t tag = 0;
+        if (job.hasView) {
+            tag = g_nextFrameTag++;
+            g_pendingViews.push_back({std::move(job.view), tag});
+            job.hasView = false;
+        }
         g_link.push(std::move(job.bytes), tag);
     } else {
         g_txQueue.push_back(std::move(job));
@@ -949,7 +949,7 @@ static void RefreshStatus()
             for (const PendingFrameView& pending : g_pendingViews)
             {
                 const int start = FrameViewEnd(g_statusView);
-                AppendTxFrameView(g_statusView, pending.view, kTxColor);
+                AppendTxFrameView(g_statusView, pending.view);
                 const int end = FrameViewEnd(g_statusView);
                 if (pending.tag != 0 && end > start)
                 {
@@ -958,7 +958,7 @@ static void RefreshStatus()
                     auto mark = g_pendingFrameMarks.find(pending.tag);
                     if (mark != g_pendingFrameMarks.end())
                     {
-                        ApplyFrameUnderline(start, end, mark->second);
+                        ApplyFrameUnderline(start, end);
                         g_pendingFrameMarks.erase(mark);
                     }
                 }
@@ -1388,11 +1388,11 @@ static void HandleReceivedFrames(std::vector<frame::Frame> &frames)
             }
         }
 
-        if (g_statusView) {
+        if (g_statusView && !frames[i].data.empty()) {
             frame::StuffResult fixS = frame::stuff(frame::serializeBody(frames[i]));
             frame::StuffResult rawS = frame::stuff(frame::serializeBody(raw));
             AppendRxFrameView(g_statusView,
-                frame::makeView(frames[i], fixS, raw, rawS, err), kRxColor);
+                frame::makeView(frames[i], fixS, raw, rawS, err));
         }
 
         if (g_tcpEnabled) {
@@ -1492,7 +1492,7 @@ static LRESULT CALLBACK StatusWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
 
         g_statusHead = CreateFrameView(hwnd, 12, 132, rc.right - 24, 26, false);
         FitFrameHeaderFont(g_statusHead, frame::fieldNames());
-        AppendRichText(g_statusHead, frame::fieldNames(), {}, kTxColor, true);
+        AppendRichText(g_statusHead, frame::fieldNames(), {}, true);
 
         g_statusView = CreateFrameView(hwnd, 12, 160, rc.right - 24,
             std::max<LONG>(60, rc.bottom - 168), true);
@@ -1668,10 +1668,8 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow)
         if (tx)
             AppendTcpLog(tcp::format(segment));
         };
-    g_link.onTaggedEvent = [](linkemu::Event event, size_t, linkemu::Tag tag) {
-        MarkFrame(tag, event == linkemu::Event::Lost
-            ? RGB(200, 0, 0)
-            : RGB(160, 0, 160));
+    g_link.onTaggedEvent = [](linkemu::Event, size_t, linkemu::Tag tag) {
+        MarkFrame(tag);
         };
 
     int x = 40;

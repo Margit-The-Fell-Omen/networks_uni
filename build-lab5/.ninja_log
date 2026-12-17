@@ -1,0 +1,17 @@
+# ninja log v7
+28	840	8180077718130797	CMakeFiles/serial_chat.dir/resources.rc.obj	9e7781b00cb27961
+25	1626	8180077718100823	CMakeFiles/serial_chat.dir/channel.cpp.obj	6ed779e75b6bf252
+163	3995	8192152641299612	CMakeFiles/serial_chat.dir/tcp.cpp.obj	843974325306bc87
+167	3983	8192152641344781	CMakeFiles/serial_chat.dir/link_emu.cpp.obj	322557a296cc4f7
+159	4477	8192152641269595	CMakeFiles/serial_chat.dir/frame.cpp.obj	bcca7cb9e37d8b91
+19	3320	8180077718040811	CMakeFiles/serial_chat.dir/serial.cpp.obj	7063215aec180ccc
+66	7494	8192152640344242	CMakeFiles/serial_chat.dir/main.cpp.obj	b2a4f0be06b9c4ad
+7494	7777	8192152714618260	serial_chat.exe	19107d2067852e30
+6	440	8192154026348842	build.ninja	5330ebe588291370
+27	1017	8192154026883979	CMakeFiles/serial_chat.dir/channel.cpp.obj	9c16b5419497b995
+31	1294	8192154026923987	CMakeFiles/serial_chat.dir/tcp.cpp.obj	8b0897cff3a22239
+36	1373	8192154026974006	CMakeFiles/serial_chat.dir/link_emu.cpp.obj	ef8e5726c4a221b0
+24	2093	8192154026854006	CMakeFiles/serial_chat.dir/frame.cpp.obj	690215795d463391
+20	2107	8192154026813974	CMakeFiles/serial_chat.dir/serial.cpp.obj	cbffd689adef4c2f
+16	4343	8192154026783991	CMakeFiles/serial_chat.dir/main.cpp.obj	b41a679650162ae
+4343	4526	8192154070053542	serial_chat.exe	d00f6ec466d57ddf

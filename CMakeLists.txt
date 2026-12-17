@@ -29,7 +29,8 @@ if(MSVC)
     # встраивает второй манифест с тем же идентификатором.
     target_link_options(serial_chat PRIVATE /MANIFEST:NO)
 else()
-    target_compile_options(serial_chat PRIVATE -O2 -s)
+    target_compile_options(serial_chat PRIVATE -O2)
+    target_link_options(serial_chat PRIVATE -static -s)
 endif()
 
 target_link_libraries(serial_chat PRIVATE user32 gdi32 advapi32)

@@ -1,0 +1,13 @@
+# ninja log v7
+27	560	8180107749446245	CMakeFiles/serial_chat.dir/resources.rc.obj	9e7781b00cb27961
+23	1680	8180107749406310	CMakeFiles/serial_chat.dir/channel.cpp.obj	6ed779e75b6bf252
+95	1929	8180107750126254	CMakeFiles/serial_chat.dir/tcp.cpp.obj	843974325306bc87
+99	1965	8180107750156278	CMakeFiles/serial_chat.dir/link_emu.cpp.obj	322557a296cc4f7
+20	2584	8180107749376263	CMakeFiles/serial_chat.dir/frame.cpp.obj	bcca7cb9e37d8b91
+17	3616	8180107749346241	CMakeFiles/serial_chat.dir/serial.cpp.obj	7063215aec180ccc
+14	5528	8180107749316242	CMakeFiles/serial_chat.dir/main.cpp.obj	b2a4f0be06b9c4ad
+5528	5675	8180107804458314	serial_chat.exe	19107d2067852e30
+16	3364	8180118533837538	CMakeFiles/serial_chat.dir/main.cpp.obj	b2a4f0be06b9c4ad
+3365	3486	8180118567315478	serial_chat.exe	19107d2067852e30
+17	3469	8180128432596698	CMakeFiles/serial_chat.dir/main.cpp.obj	b2a4f0be06b9c4ad
+3469	3600	8180128467115546	serial_chat.exe	19107d2067852e30

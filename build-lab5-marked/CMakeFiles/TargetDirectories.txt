@@ -1,0 +1,3 @@
+C:/Users/Тимофей/Desktop/labs/networks_uni/build-lab5-marked/CMakeFiles/serial_chat.dir
+C:/Users/Тимофей/Desktop/labs/networks_uni/build-lab5-marked/CMakeFiles/edit_cache.dir
+C:/Users/Тимофей/Desktop/labs/networks_uni/build-lab5-marked/CMakeFiles/rebuild_cache.dir
