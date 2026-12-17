@@ -64,7 +64,7 @@ namespace tcp
         void setState(State s);
         void transmit(const Segment &s);            // лог + onOutgoing
         void emitTracked(Segment s);                // занимает номера: запомнить, запустить таймер
-        void sendAck();                             // чистый ACK, номера не занимает
+        void sendAck();                             // пустой ACK только для SYN/FIN
         void retransmit();
         void armTimer();
         void pump();                                // отправить следующее (данные или FIN)
@@ -91,7 +91,8 @@ namespace tcp
         size_t m_rxCount = 0;
 
         bool    m_inFlight = false;
-        Segment m_lastSent;                // для повтора
+        std::vector<Segment> m_unacked;    // отправленные, но не подтверждённые сегменты
+        std::vector<Segment> m_ooo;        // принятые не по порядку (ожидание пропуска)
         std::chrono::steady_clock::time_point m_deadline;
         std::chrono::steady_clock::time_point m_twDeadline;
         std::chrono::steady_clock::time_point m_finWait2Deadline;
@@ -100,6 +101,8 @@ namespace tcp
         bool m_closeRequested = false;
         bool m_finSent = false;
         bool m_peerFinReceived = false;
+        bool m_canStartMessage = false;    // можно начать новое сообщение (data)
+        bool m_peerDataReceived = false;   // уже получали data-сегмент от пира
 
         std::mt19937 m_rng;
     };
