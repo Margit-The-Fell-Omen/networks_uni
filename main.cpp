@@ -678,24 +678,6 @@ static void ApplyFrameUnderline(int start, int end)
     SendMessageW(g_statusView, WM_VSCROLL, SB_BOTTOM, 0);
 }
 
-static void MarkFrame(uint64_t tag)
-{
-    if (tag == 0)
-        return;
-
-    auto it = g_frameRanges.find(tag);
-    if (it == g_frameRanges.end())
-    {
-        // Кадр ещё не выведен в окно состояния — запомним пометку.
-        g_pendingFrameMarks.insert(tag);
-        return;
-    }
-
-    const FrameTextRange range = it->second;
-    g_frameRanges.erase(it);
-    ApplyFrameUnderline(range.start, range.end);
-}
-
 static void SendFrameData(const std::vector<uint8_t>& data)
 {
     if (!g_serial.isOpen())
