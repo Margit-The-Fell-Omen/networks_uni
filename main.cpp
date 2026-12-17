@@ -1668,8 +1668,7 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow)
         if (tx)
             AppendTcpLog(tcp::format(segment));
         };
-    g_link.onTaggedEvent = [](linkemu::Event, size_t, linkemu::Tag tag) {
-        MarkFrame(tag);
+    g_link.onTaggedEvent = [](linkemu::Event, size_t, linkemu::Tag) {
         };
 
     int x = 40;
