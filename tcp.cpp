@@ -67,6 +67,9 @@ namespace tcp {
         m_inFlight = true;
         m_retries = 0;
         m_dupAcks = 0;
+        // SN продвигается только данными: на число байт данных,
+        // а у сегмента без данных — на 0.
+        m_sndNxt = static_cast<uint8_t>(m_sndNxt + s.data.size());
         armTimer();
         transmit(s);
     }
@@ -188,8 +191,6 @@ namespace tcp {
                 --m_txCount;
             }
             emitTracked(d);
-            // SN увеличивается на 1 только после передачи сегмента с данными.
-            m_sndNxt = static_cast<uint8_t>(m_sndNxt + 1);
             return;
         }
 
@@ -358,8 +359,8 @@ namespace tcp {
             for (uint8_t byte : s.data)
                 m_rxBuf[m_rxCount++] = byte;
 
-            // SN — номер сегмента: следующий ожидаемый номер +1 за сегмент с данными.
-            m_rcvNxt = static_cast<uint8_t>(m_rcvNxt + 1);
+            // SN продвигается на число байт данных.
+            m_rcvNxt = static_cast<uint8_t>(m_rcvNxt + s.data.size());
             if (onDeliver && m_rxCount > 0)
                 onDeliver(m_rxBuf.data(), m_rxCount);
             m_rxCount = 0;
