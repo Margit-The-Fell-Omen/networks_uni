@@ -240,27 +240,11 @@ namespace frame {
 
     static constexpr size_t NOT_FOUND = static_cast<size_t>(-1);
 
-    // Jam-сигнал — серия из JAM_BYTES байт JAM_VALUE (вариант 1: 4 байта 0xFF).
-    static size_t findJam(const vector<uint8_t> &buf, size_t &runLen) {
-        runLen = 0;
-        const size_t jamLen = static_cast<size_t>(channel::JAM_BYTES);
-        for (size_t i = 0; i + jamLen <= buf.size(); i++) {
-            bool match = true;
-            for (size_t k = 0; k < jamLen; k++) {
-                if (buf[i + k] != channel::JAM_VALUE) {
-                    match = false;
-                    break;
-                }
-            }
-            if (!match)
-                continue;
-            size_t end = i + jamLen;
-            while (end < buf.size() && buf[end] == channel::JAM_VALUE)
-                end++;
-            runLen = end - i;
-            return i;
-        }
-        return NOT_FOUND;
+    // Jam-сигнал — серия из JAM_BYTES байт JAM_VALUE (вариант 1: 1 байт 0x10).
+    static size_t findJam(const vector<uint8_t> &buf) {
+        auto it = std::search_n(buf.begin(), buf.end(),
+                                static_cast<size_t>(channel::JAM_BYTES), channel::JAM_VALUE);
+        return it == buf.end() ? NOT_FOUND : static_cast<size_t>(it - buf.begin());
     }
 
     static size_t findFlag(const vector<uint8_t> &buf, size_t from) {
@@ -278,68 +262,29 @@ namespace frame {
         return NOT_FOUND;
     }
 
-    Receiver::Receiver()
-        : m_rng(static_cast<unsigned>(std::random_device{}()) ^
-                static_cast<unsigned>(std::chrono::steady_clock::now().time_since_epoch().count()))
-    {
-    }
-
     vector<Frame> Receiver::feed(const uint8_t *p, size_t n) {
         m_buf.insert(m_buf.end(), p, p + n);
-        m_lastByte = std::chrono::steady_clock::now();
         vector<Frame> out;
-        process(out, false);
+        process(out);
         return out;
     }
 
-    vector<Frame> Receiver::flush(int timeoutMs) {
-        vector<Frame> out;
-        if (m_buf.empty())
-            return out;
-
-        const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
-            std::chrono::steady_clock::now() - m_lastByte).count();
-        if (elapsed < timeoutMs)
-            return out;
-
-        process(out, true);
-        return out;
-    }
-
-    void Receiver::process(vector<Frame> &out, bool isFinal) {
+    void Receiver::process(vector<Frame> &out) {
         auto detectCollision = [&](size_t limit) -> bool {
-            size_t jamLen = 0;
-            const size_t jam = findJam(m_buf, jamLen);
+            const size_t jam = findJam(m_buf);
             if (jam == NOT_FOUND || jam >= limit)
                 return false;
 
-            m_buf.erase(m_buf.begin(), m_buf.begin() + jam + jamLen);
-            ++m_collisions;
-            const int n = std::min(m_collisions, 10);
-            const int k = std::uniform_int_distribution<int>(0, (1 << n) - 1)(m_rng);
-            const int delayMs = k * channel::SLOT_TIME_MS;
-            m_backoffUntil = std::chrono::steady_clock::now() +
-                             std::chrono::milliseconds(delayMs);
-            m_backoffActive = true;
-            if (m_onCollision)
-                m_onCollision(m_collisions, delayMs);
+            m_buf.erase(m_buf.begin(), m_buf.begin() + jam + channel::JAM_BYTES);
             return true;
         };
 
         while (true) {
-            if (m_backoffActive) {
-                if (std::chrono::steady_clock::now() < m_backoffUntil)
-                    return;                  // выжидаем случайную задержку
-                m_backoffActive = false;
-            }
-
             const size_t start = findFlag(m_buf, 0);
             if (start == NOT_FOUND) {
                 if (detectCollision(m_buf.size()))
                     continue;
-                if (isFinal)
-                    m_buf.clear();           // данных больше не будет — мусор выбрасываем
-                else if (m_buf.size() > FLAG_LEN - 1)
+                if (m_buf.size() > FLAG_LEN - 1)
                     m_buf.erase(m_buf.begin(), m_buf.end() - (FLAG_LEN - 1));
                 return;
             }
@@ -352,8 +297,6 @@ namespace frame {
             if (raw.size() < BODY_LEN) {
                 if (detectCollision(m_buf.size()))
                     continue;
-                if (isFinal)
-                    m_buf.clear();           // кадр так и не дослан
                 return;                      // кадр ещё не пришёл целиком — ждём
             }
 
@@ -380,7 +323,6 @@ namespace frame {
             if (ok) {
                 out.push_back(f);
                 m_buf.erase(m_buf.begin(), m_buf.begin() + frameLen);
-                m_collisions = 0;
                 if (m_buf.empty())
                     return;
                 continue;

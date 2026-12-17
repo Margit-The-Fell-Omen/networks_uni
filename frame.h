@@ -5,11 +5,7 @@
 #pragma once
 #include <cstdint>
 #include <cstddef>
-#include <chrono>
-#include <functional>
-#include <random>
 #include <string>
-#include <utility>
 #include <vector>
 
 namespace frame
@@ -100,31 +96,15 @@ namespace frame
                        const Frame &sent, const StuffResult &sentStuffed, const ErrorInfo &err);
 
     // Сборщик кадров на приёмной стороне.
-    // Выполняет упрощённый CSMA/CD: прослушивание, обнаружение коллизии
-    // по jam-сигналу и случайную экспоненциальную задержку.
+    // Распознаёт jam-сигнал и отбрасывает оборванный кадр.
     class Receiver
     {
     public:
-        using CollisionFn = std::function<void(int attempt, int delayMs)>;
-
-        Receiver();
-        void setOnCollision(CollisionFn fn) { m_onCollision = std::move(fn); }
-
         // Возвращает принятые кадры
         std::vector<Frame> feed(const uint8_t *p, size_t n);
-        // Отдаёт последний кадр, если с приёма последнего байта прошло >= timeoutMs.
-        // Нужен для кадра, за которым больше ничего не идёт: конец нулей резерва
-        // иначе нечем подтвердить.
-        std::vector<Frame> flush(int timeoutMs = 120);
     private:
         std::vector<uint8_t> m_buf;
-        std::chrono::steady_clock::time_point m_lastByte;
-        std::chrono::steady_clock::time_point m_backoffUntil;
-        bool m_backoffActive = false;
-        int m_collisions = 0;
-        std::mt19937 m_rng;
-        CollisionFn m_onCollision;
-        void process(std::vector<Frame> &out, bool isFinal);
+        void process(std::vector<Frame> &out);
     };
 }
 

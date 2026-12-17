@@ -702,11 +702,6 @@ static LRESULT CALLBACK ControlWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
 
                 g_currentBaud = baud;
                 g_receiver = frame::Receiver();
-                g_receiver.setOnCollision([](int attempt, int) {
-                    if (attempt == 1 && !g_stars.empty())
-                        g_stars += L' ';
-                    g_stars += L'*';
-                });
                 g_pendingText.clear();
                 g_txQueue.clear();
                 g_stars.clear();
@@ -849,7 +844,6 @@ static LRESULT CALLBACK OutputWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
             ES_READONLY | ES_AUTOVSCROLL,
             12, 40, 460, 268, hwnd, nullptr, nullptr, nullptr);
         SetFont(g_outputEdit);
-        SetTimer(hwnd, 1, 20, nullptr);   // проверка таймаута последнего кадра
         return 0;
     }
 
@@ -859,13 +853,6 @@ static LRESULT CALLBACK OutputWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
         HandleReceivedFrames(frames);
         return 0;
     }
-
-    case WM_TIMER:
-        if (wParam == 1) {
-            std::vector<frame::Frame> frames = g_receiver.flush(120);
-            HandleReceivedFrames(frames);
-        }
-        return 0;
 
     case WM_INITMENUPOPUP:
         if (lParam == 0) {
@@ -882,7 +869,6 @@ static LRESULT CALLBACK OutputWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
         return 0;
 
     case WM_DESTROY:
-        KillTimer(hwnd, 1);
         if (hwnd == g_outputWnd) g_outputWnd = nullptr;
         if (g_inputWnd && !IsLastRemaining())
             g_inputLocked = true;

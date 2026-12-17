@@ -17,8 +17,8 @@ namespace channel
     constexpr int MAX_ATTEMPTS      = 16;
     constexpr int BUSY_WAIT_MS      = 10;
     constexpr int SLOT_TIME_MS      = 50;
-    constexpr int JAM_BYTES         = 4;
-    constexpr uint8_t JAM_VALUE     = 0xFF;
+    constexpr int JAM_BYTES         = 1;
+    constexpr uint8_t JAM_VALUE     = 0x10;
     constexpr int CHUNK_BYTES       = 8;
 
     struct Config
