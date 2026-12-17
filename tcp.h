@@ -16,7 +16,7 @@ namespace tcp
 
     constexpr size_t MSS              = 77;   // = frame::MAX_DATA_LEN
     constexpr size_t TCP_BUFFER_SIZE  = 256;  // фиксированный размер буферов TCP
-    constexpr int    RTO_MS           = 500;  // фиксированный таймаут повтора
+    constexpr int    RTO_MS           = 2000;  // фиксированный таймаут повтора
     constexpr int    MAX_RETRIES      = 10;   // повторов одного сегмента до обрыва соединения
     constexpr int    DUP_ACK_LIMIT    = 3;    // порог Fast Retransmit
     constexpr int    FIN_WAIT2_MS     = 4 * RTO_MS; // таймаут ожидания FIN в FIN_WAIT_2

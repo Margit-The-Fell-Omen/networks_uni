@@ -1582,14 +1582,10 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow)
 
     // Широкое окно состояния — внизу, как в предыдущих лабораторных.
     int statusX = x;
-    int statusY = 790;
+    int statusY = 600;
     int statusW = screenW - 80;
     int statusH = work.bottom - statusY - 20;
-    if (statusH < 200) {
-        statusY = 610;
-        statusW = 420;
-        statusH = 290;
-    }
+
 
     g_statusWnd = CreateWindowExW(0, kStatusClass, L"Состояние",
         WindowStyle, statusX, statusY, statusW, statusH,
