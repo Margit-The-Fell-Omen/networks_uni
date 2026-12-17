@@ -19,6 +19,7 @@ namespace tcp
     constexpr int    RTO_MS           = 500;  // фиксированный таймаут повтора
     constexpr int    MAX_RETRIES      = 10;   // повторов одного сегмента до обрыва соединения
     constexpr int    DUP_ACK_LIMIT    = 3;    // порог Fast Retransmit
+    constexpr int    FIN_WAIT2_MS     = 4 * RTO_MS; // таймаут ожидания FIN в FIN_WAIT_2
 
     static_assert(TCP_BUFFER_SIZE >= MSS, "TCP buffer must hold at least one segment");
 
@@ -49,6 +50,7 @@ namespace tcp
         std::function<void(const Segment &)>          onOutgoing;  // формирование кадра
         std::function<void(const uint8_t *, size_t)>  onDeliver;   // данные по порядку -> окно вывода
         std::function<void(State)>                    onState;
+        std::function<void()>                         onError;     // аварийный обрыв / сброс соединения
         std::function<void(const Segment &, bool tx)> onLog;       // каждый сегмент (tx=true - отправлен)
 
         State state() const { return m_state; }
@@ -70,11 +72,15 @@ namespace tcp
         void handleData(const Segment &s);
         void onAllAcked();
         void enterTimeWait();
+        void enterFinWait2();
+        void fail();                                // аварийно закрыть соединение
+        void acceptSyn(const Segment &s);           // пассивно принять SYN (Listen / перезапуск)
 
         State m_state = State::Closed;
         uint8_t m_sndUna = 0;   // самый старый неподтверждённый
         uint8_t m_sndNxt = 0;   // следующий к отправке
         uint8_t m_rcvNxt = 0;   // следующий ожидаемый
+        uint8_t m_peerIsn = 0;  // ISN последнего принятого SYN
 
         std::array<uint8_t, TCP_BUFFER_SIZE> m_txBuf{}; // буфер передачи
         size_t m_txHead = 0;
@@ -88,6 +94,7 @@ namespace tcp
         Segment m_lastSent;                // для повтора
         std::chrono::steady_clock::time_point m_deadline;
         std::chrono::steady_clock::time_point m_twDeadline;
+        std::chrono::steady_clock::time_point m_finWait2Deadline;
         int  m_retries = 0;
         int  m_dupAcks = 0;
         bool m_closeRequested = false;

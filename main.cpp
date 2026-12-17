@@ -719,10 +719,7 @@ static void SendFrameData(const std::vector<uint8_t>& data)
     frame::Frame view = f;                            // в окно состояния — без добивки
     frame::Frame viewSent = sent;
 
-    if (f.data.size() < frame::MAX_DATA_LEN)
-        f.data.resize(frame::MAX_DATA_LEN, 0x00);     // добивка до фиксированного тела
-    if (sent.data.size() < frame::MAX_DATA_LEN)
-        sent.data.resize(frame::MAX_DATA_LEN, 0x00);
+    // Добивка до фиксированного поля данных выполняется в serializeBody().
 
     frame::StuffResult clean = frame::stuff(frame::serializeBody(f));
     frame::StuffResult s = err.applied ? frame::stuff(frame::serializeBody(sent)) : clean;
@@ -755,8 +752,6 @@ static void SendTcpSegment(const tcp::Segment& segment)
     crc::setFCS(f);                                   // FCS по-прежнему только по данным
 
     frame::Frame view = f;                            // в окно состояния — без добивки
-    if (f.data.size() < frame::MAX_DATA_LEN)
-        f.data.resize(frame::MAX_DATA_LEN, 0x00);     // добивка до фиксированного тела
 
     frame::StuffResult stuffed = frame::stuff(frame::serializeBody(f));
     frame::StuffResult viewStuffed = frame::stuff(frame::serializeBody(view));
@@ -1639,6 +1634,12 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow)
     g_tcp.onDeliver = [](const uint8_t *data, size_t size) {
         AppendTcpData(data, size);
         };
+    g_tcp.onError = []() {
+        // Аварийный обрыв (исчерпаны повторы, сброс пиром, FIN_WAIT_2):
+        // текущий кусок не потерян и будет передан заново в новом соединении.
+        g_tcpChunkLoaded = false;
+        };
+
     g_tcp.onState = [](tcp::State state) {
         UpdateTcpControls();
         RefreshStatus();
@@ -1648,10 +1649,20 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow)
 
         // Пассивная сторона получила FIN: завершаем свою сторону,
         // чтобы автоматически вернуться в LISTEN.
-        if (state == tcp::State::CloseWait)
+        if (state == tcp::State::CloseWait) {
             g_tcp.close();
-        else
-            PumpTcpApp();
+            return;
+        }
+
+        // Если удалённая сторона закрыла соединение, пока наш кусок уже
+        // был загружен и успешно подтверждён, снимаем его с очереди здесь.
+        if (state == tcp::State::Closed && g_tcpChunkLoaded && g_tcp.txIdle()) {
+            if (!g_tcpChunks.empty())
+                g_tcpChunks.pop_front();
+            g_tcpChunkLoaded = false;
+        }
+
+        PumpTcpApp();
         };
     g_tcp.onLog = [](const tcp::Segment& segment, bool tx) {
         if (tx)

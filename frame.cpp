@@ -2,6 +2,7 @@
 // Created by Михаил on 29.09.2026.
 //
 #include "frame.h"
+#include <algorithm>
 #include <chrono>
 #include <random>
 
@@ -139,8 +140,11 @@ namespace frame {
     std::vector<uint8_t> serializeBody(const Frame &f) {
         vector <uint8_t> bytes;
         bytes.push_back(f.messageStart);
-        bytes.push_back(f.framesLeft);
-        bytes.insert(bytes.end(), f.data.begin(), f.data.end());
+
+        const size_t dataLen = std::min(f.data.size(), MAX_DATA_LEN);
+        bytes.push_back(static_cast<uint8_t>(dataLen));
+        bytes.insert(bytes.end(), f.data.begin(), f.data.begin() + dataLen);
+        bytes.insert(bytes.end(), MAX_DATA_LEN - dataLen, 0x00); // добивка поля данных
 
         for (size_t i = 0; i < FCS_LEN; i++) {
             bytes.push_back(f.fcs[i]);
@@ -157,23 +161,24 @@ namespace frame {
     }
 
     bool parseBody(const vector<uint8_t> &body, Frame &f) {
-        if (body.size() < 1 + 1 + FCS_LEN + TCP_HEADER_LEN + RESERVED_LEN) {
+        const size_t fcsOffset = 2 + MAX_DATA_LEN;
+        const size_t tcpOffset = fcsOffset + FCS_LEN;
+        const size_t bodyLen = tcpOffset + TCP_HEADER_LEN + RESERVED_LEN;
+        if (body.size() < bodyLen) {
             return false;
         }
 
-        size_t dataLen = body.size() - 1 - 1 - FCS_LEN - TCP_HEADER_LEN - RESERVED_LEN;
+        const size_t dataLen = body[1];
         if (dataLen > MAX_DATA_LEN)
             return false;
 
         f.messageStart = body[0];
-        f.framesLeft = body[1];
-        f.data.assign(body.begin() + 2, body.begin() + dataLen + 2);
+        f.data.assign(body.begin() + 2, body.begin() + 2 + dataLen);
 
         for (size_t i = 0; i < FCS_LEN; i++) {
-            f.fcs[i] = body[2 + dataLen + i];
+            f.fcs[i] = body[fcsOffset + i];
         }
 
-        const size_t tcpOffset = 2 + dataLen + FCS_LEN;
         f.sn = body[tcpOffset];
         f.an = body[tcpOffset + 1];
         f.flags = body[tcpOffset + 2];
@@ -183,10 +188,6 @@ namespace frame {
             if (f.reserved[i] != 0)   // резерв обязан быть нулевым, иначе кадр сбойный
                 return false;
         }
-
-        // Нули в конце поля данных — добивка до фиксированного размера, а не данные
-        while (!f.data.empty() && f.data.back() == 0)
-            f.data.pop_back();
 
         return true;
     }
@@ -346,7 +347,7 @@ namespace frame {
     static const size_t FIELD_COUNT = 5;
 
     static const wchar_t *FIELD_NAMES[FIELD_COUNT] = {
-        L"Флаг", L"Начало сообщения", L"Осталось кадров", L"Данные", L"FCS"
+        L"Флаг", L"Начало сообщения", L"Длина данных", L"Данные", L"FCS"
     };
 
     constexpr size_t COLUMN_WIDTH[FIELD_COUNT] = { 72, 16, 16, 120, 20 };
@@ -476,7 +477,8 @@ namespace frame {
         view.before += L' ';
         appendCentered(view.before, valueString(&f.messageStart, 1), COLUMN_WIDTH[1]);
         view.before += L' ';
-        appendCentered(view.before, valueString(&f.framesLeft, 1), COLUMN_WIDTH[2]);
+        const uint8_t dataLen = static_cast<uint8_t>(f.data.size());
+        appendCentered(view.before, valueString(&dataLen, 1), COLUMN_WIDTH[2]);
         view.before += L' ';
 
         appendCentered(view.before, valueString(f.data.data(), f.data.size()), COLUMN_WIDTH[3]);
