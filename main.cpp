@@ -751,8 +751,9 @@ static void PumpTcpApp()
         g_tcpChunkLoaded = true;
     }
 
-    if (g_tcp.txIdle()) {
-        // Текущая часть сообщения (буфер) подтверждена ответным data-сегментом.
+    if (g_tcpChunkLoaded && g_tcp.txSent()) {
+        // Порция отправлена — можно принимать следующее сообщение,
+        // не дожидаясь подтверждения предыдущего (окно TCP).
         if (!g_tcpChunks.empty())
             g_tcpChunks.pop_front();
         g_tcpChunkLoaded = false;
@@ -1615,21 +1616,20 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow)
         WindowStyle, x + 420, 60, 500, 330,
         nullptr, nullptr, hInstance, nullptr);
     g_outputWnd = CreateWindowExW(0, kOutputClass, L"Вывод сообщений",
-        WindowStyle, x + 420, 410, 500, 370,
+        WindowStyle, x + 940, 60, 500, 370,
         nullptr, nullptr, hInstance, nullptr);
     const int screenW = GetSystemMetrics(SM_CXSCREEN);
     RECT work = { 0, 0, screenW, GetSystemMetrics(SM_CYSCREEN) };
     SystemParametersInfoW(SPI_GETWORKAREA, 0, &work, 0);
 
-    // Широкое окно состояния — внизу, как в предыдущих лабораторных.
+    // Окно состояния — под верхними окнами, на всю оставшуюся высоту.
     int statusX = x;
-    int statusY = 790;
+    int statusY = 450;
     int statusW = screenW - 80;
     int statusH = work.bottom - statusY - 20;
-    if (statusH < 200) {
-        statusY = 610;
-        statusW = 420;
-        statusH = 290;
+    if (statusH < 240) {
+        statusY = static_cast<int>(std::max<LONG>(440, work.bottom - 260));
+        statusH = static_cast<int>(std::max<LONG>(200, work.bottom - statusY - 20));
     }
 
     g_statusWnd = CreateWindowExW(0, kStatusClass, L"Состояние",

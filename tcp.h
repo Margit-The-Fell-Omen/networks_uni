@@ -15,11 +15,18 @@ namespace tcp
     constexpr uint8_t FIN = 1 << 2;     // передача закончена -> закрываем сторону соединения
 
     constexpr size_t MSS              = 77;   // = frame::MAX_DATA_LEN
-    constexpr size_t TCP_BUFFER_SIZE  = 256;  // фиксированный размер буферов TCP
-    constexpr int    RTO_MS           = 500;  // фиксированный таймаут повтора
+    // 255, а не 256: при 8-битном SN полный буфер в 256 байт замыкает
+    // следующий SN на стартовый, и подтверждение всего буфера неотличимо
+    // от дублирующего ACK.
+    constexpr size_t TCP_BUFFER_SIZE  = 255;  // фиксированный размер буферов TCP
+    constexpr int    RTO_MS           = 120000; // увеличенный таймаут повтора (120 с)
     constexpr int    MAX_RETRIES      = 10;   // повторов одного сегмента до обрыва соединения
     constexpr int    DUP_ACK_LIMIT    = 3;    // порог Fast Retransmit
-    constexpr int    FIN_WAIT2_MS     = 4 * RTO_MS; // таймаут ожидания FIN в FIN_WAIT_2
+    constexpr int    ACK_DELAY_MS     = 50;   // задержка ACK, если нечего отправить с данными
+    // Таймауты закрытия не привязываем к огромному RTO, иначе после
+    // закрытия соединение зависает в TIME_WAIT/ожидании на минуты.
+    constexpr int    FIN_WAIT2_MS     = 2000;
+    constexpr int    TIME_WAIT_MS     = 1000;
 
     static_assert(TCP_BUFFER_SIZE >= MSS, "TCP buffer must hold at least one segment");
 
@@ -58,8 +65,10 @@ namespace tcp
         State state() const { return m_state; }
         bool initiated() const { return m_initiated; } // активное открытие (connect)
 
-        // Все данные буфера передачи отправлены и подтверждены.
+        // Все данные буфера отправлены и подтверждены.
         bool txIdle() const { return m_txCount == 0 && !m_inFlight && !m_txActive; }
+        // Все данные буфера уже отправлены (можно класть следующую порцию).
+        bool txSent() const { return m_txCount == 0 && m_txPlan.empty(); }
         size_t txFree() const { return TCP_BUFFER_SIZE - m_txCount; }
 
     private:
@@ -109,6 +118,8 @@ namespace tcp
         std::chrono::steady_clock::time_point m_deadline;
         std::chrono::steady_clock::time_point m_twDeadline;
         std::chrono::steady_clock::time_point m_finWait2Deadline;
+        std::chrono::steady_clock::time_point m_ackDeadline;
+        bool m_ackPending = false;         // отложенный ACK, если нет данных для пиггибэка
         int  m_retries = 0;
         int  m_dupAcks = 0;
         bool m_closeRequested = false;
@@ -116,8 +127,8 @@ namespace tcp
         bool m_peerFinReceived = false;
         bool m_peerDataReceived = false;   // получены data/FIN от пира
         bool m_initiated = false;          // соединение открыто через connect()
-        bool m_lossPending = false;        // текущий сегмент потерян, ждём RTO
-        bool m_hasTurn = false;            // маятник: этому узлу сейчас можно слать data
+        bool m_fastRetransmitted = false;  // повтор уже сделан по 3 dup ACK
+        bool m_gapAckSent = false;         // 3 dup ACK для текущего пропуска уже отправлены
 
         std::mt19937 m_rng;
     };
