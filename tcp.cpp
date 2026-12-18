@@ -110,19 +110,15 @@ namespace tcp {
         // неподтверждённого байта (m_sndUna).
         if (m_unacked.empty())
             return;
-        Segment *target = nullptr;
-        for (Segment &u : m_unacked) {
-            if (!u.data.empty() && u.sn == m_sndUna) {
-                target = &u;
-                break;
-            }
-        }
-        if (!target) {
+        auto it = std::find_if(m_unacked.begin(), m_unacked.end(), [&](const Segment &u) {
+            return !u.data.empty() && u.sn == m_sndUna;
+        });
+        if (it == m_unacked.end()) {
             if (!m_unacked.front().data.empty())
                 return;                 // этот байт ещё даже не отправлен
-            target = &m_unacked.front(); // SYN/FIN
+            it = m_unacked.begin();     // SYN/FIN
         }
-        Segment s = *target;
+        Segment s = *it;
         if (s.flags & ACK)
             s.an = m_rcvNxt;
         armTimer();
@@ -346,25 +342,18 @@ namespace tcp {
 
         m_peerDataReceived = true;  // получено подтверждение/ответ от пира
 
-        bool hasData = false;
-        for (const Segment &u : m_unacked)
-            if (!u.data.empty()) {
-                hasData = true;
-                break;
-            }
+        const bool hasData = std::any_of(m_unacked.begin(), m_unacked.end(),
+            [](const Segment &u) { return !u.data.empty(); });
 
         // SYN/SYN-ACK/FIN не занимают SN: их подтверждение приходит
         // с тем же an == m_sndNxt.
-        if (!hasData)
-        {
-            if (s.an == m_sndNxt)
-            {
+        if (!hasData) {
+            if (s.an == m_sndNxt) {
                 m_sndUna = m_sndNxt;
-                m_dupAcks = 0;
-                m_retries = 0;
-                m_fastRetransmitted = false;
                 m_unacked.clear();
                 m_inFlight = false;
+                m_dupAcks = m_retries = 0;
+                m_fastRetransmitted = false;
                 onAllAcked();
             }
             return;
@@ -374,36 +363,19 @@ namespace tcp {
         const uint8_t ackedBytes = static_cast<uint8_t>(s.an - oldUna);
         const uint8_t outstanding = static_cast<uint8_t>(m_sndNxt - oldUna);
 
-        if (ackedBytes == 0)
-        {
-            // Дублирующий ACK: новых данных не подтверждает.
-            // Для Fast Retransmit считаем только чистые ACK (без данных)
-            // и только если сегмент с SN == m_sndUna уже отправлен.
-            if (s.data.empty() && !(s.flags & (SYN | FIN)))
-            {
-                bool oldestSent = false;
-                for (const Segment &u : m_unacked)
-                    if (!u.data.empty() && u.sn == m_sndUna)
-                    {
-                        oldestSent = true;
-                        break;
-                    }
-                if (oldestSent)
-                {
-                    ++m_dupAcks;
-                    if (m_dupAcks >= DUP_ACK_LIMIT && !m_fastRetransmitted)
-                    {
-                        m_fastRetransmitted = true;
-                        if (++m_retries > MAX_RETRIES)
-                            fail();
-                        else
-                            retransmit();   // Fast Retransmit потерянного сегмента
-                    }
-                }
-                else
-                {
-                    m_dupAcks = 0;
-                }
+        if (ackedBytes == 0) {
+            // Дублирующий ACK для Fast Retransmit: только чистый ACK и только
+            // если сегмент с SN == m_sndUna уже отправлен.
+            if (!s.data.empty() || (s.flags & (SYN | FIN)))
+                return;
+            if (std::none_of(m_unacked.begin(), m_unacked.end(),
+                    [&](const Segment &u) { return !u.data.empty() && u.sn == m_sndUna; })) {
+                m_dupAcks = 0;
+                return;
+            }
+            if (++m_dupAcks >= DUP_ACK_LIMIT && !m_fastRetransmitted) {
+                m_fastRetransmitted = true;
+                if (++m_retries > MAX_RETRIES) fail(); else retransmit();
             }
             return;
         }
@@ -411,51 +383,45 @@ namespace tcp {
         if (ackedBytes > outstanding)
             return;
 
-        // Снимаем подтверждённые байты с неподтверждённых сегментов.
-        // Сегменты могли уйти не по порядку (соседние переставлены).
-        std::vector<Segment> remain;
-        remain.reserve(m_unacked.size());
-        for (Segment &u : m_unacked)
-        {
-            if (u.data.empty())
-            {
-                remain.push_back(std::move(u));
+        // Снимаем подтверждённые байты с неподтверждённых сегментов
+        // (сегменты могли уйти не по порядку).
+        for (auto it = m_unacked.begin(); it != m_unacked.end();) {
+            Segment &u = *it;
+            if (u.data.empty()) {
+                ++it;
                 continue;
             }
             const uint8_t startOff = static_cast<uint8_t>(u.sn - oldUna);
+            if (startOff >= ackedBytes) {
+                ++it;
+                continue;
+            }
             const uint8_t endOff = static_cast<uint8_t>(startOff + u.data.size());
-            if (startOff < ackedBytes)
-            {
-                if (endOff <= ackedBytes)
-                    continue;           // сегмент подтверждён целиком
-                const size_t cut = static_cast<size_t>(ackedBytes - startOff);
-                u.data.erase(u.data.begin(),
-                             u.data.begin() + static_cast<std::ptrdiff_t>(cut));
-                u.sn = static_cast<uint8_t>(u.sn + cut);
+            if (endOff <= ackedBytes) {
+                it = m_unacked.erase(it);
+                continue;
             }
-            remain.push_back(std::move(u));
+            const size_t cut = static_cast<size_t>(ackedBytes - startOff);
+            u.data.erase(u.data.begin(),
+                         u.data.begin() + static_cast<std::ptrdiff_t>(cut));
+            u.sn = static_cast<uint8_t>(u.sn + cut);
+            ++it;
         }
-        m_unacked.swap(remain);
         m_sndUna = s.an;
-        m_retries = 0;
+        m_dupAcks = m_retries = 0;
         m_fastRetransmitted = false;
-        m_dupAcks = 0;
 
-        if (m_unacked.empty())
-        {
-            m_inFlight = false;
-            if (m_txPlan.empty() && m_txCount == 0)
-            {
-                m_sndUna = m_sndNxt;
-                m_txActive = false;
-                m_txChunkLen = 0;
-                onAllAcked();
-            }
-        }
-        else
-        {
+        if (!m_unacked.empty()) {
             armTimer();
+            return;
         }
+        m_inFlight = false;
+        if (!m_txPlan.empty() || m_txCount != 0)
+            return;
+        m_sndUna = m_sndNxt;
+        m_txActive = false;
+        m_txChunkLen = 0;
+        onAllAcked();
     }
 
     void Connection::onAllAcked()
