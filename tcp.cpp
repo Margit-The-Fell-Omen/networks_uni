@@ -36,8 +36,13 @@ namespace tcp {
     }
 
     void Connection::reset() {
-        m_txHead = m_txTail = m_txCount = 0;
+        m_txCount = 0;
+        m_txChunkLen = 0;
+        m_txBaseSN = 0;
+        m_txActive = false;
+        m_txPlan.clear();
         m_rxCount = 0;
+        m_rxSeen.fill(0);
         m_inFlight = false;
         m_unacked.clear();
         m_ooo.clear();
@@ -47,6 +52,9 @@ namespace tcp {
         m_finSent =false;
         m_peerFinReceived = false;
         m_peerDataReceived = false;
+        m_initiated = false;
+        m_lossPending = false;
+        m_hasTurn = false;
 
         const uint8_t isn = static_cast<uint8_t>(std::uniform_int_distribution<int>(0,255)(m_rng));
         m_sndUna = m_sndNxt = isn;
@@ -70,11 +78,19 @@ namespace tcp {
         m_inFlight = true;
         m_retries = 0;
         m_dupAcks = 0;
-        // SN продвигается только данными: на число байт данных,
-        // а у сегмента без данных — на 0.
-        m_sndNxt = static_cast<uint8_t>(m_sndNxt + s.data.size());
+        m_lossPending = false;
         armTimer();
         transmit(s);
+    }
+
+    void Connection::onLinkLoss()
+    {
+        // Не переотправляем сразу: только запускаем RTO для текущего
+        // неподтверждённого сегмента.
+        if (!m_inFlight || m_unacked.empty())
+            return;
+        m_lossPending = true;
+        armTimer();
     }
 
     void Connection::sendAck() {
@@ -121,6 +137,7 @@ namespace tcp {
     void Connection::acceptSyn(const Segment &s) {
         m_peerIsn = s.sn;
         m_rcvNxt = s.sn;
+        m_hasTurn = false;          // первый data-сегмент шлёт активная сторона
         Segment r;
         r.flags = SYN | ACK;
         r.sn = m_sndNxt;
@@ -136,6 +153,7 @@ namespace tcp {
 
     void Connection::connect() {
         reset();
+        m_initiated = true;
         setState(State::SynSent);
 
         Segment syn;
@@ -150,13 +168,36 @@ namespace tcp {
             return false;
         if (m_closeRequested)
             return false;
-        if (n > TCP_BUFFER_SIZE - m_txCount)
+        if (m_txActive || n > TCP_BUFFER_SIZE)
             return false;                       // фиксированный буфер переполнен
 
-        for (size_t i = 0; i < n; ++i) {
-            m_txBuf[m_txTail] = p[i];
-            m_txTail = (m_txTail + 1) % TCP_BUFFER_SIZE;
-            ++m_txCount;
+        if (n == 0)
+            return true;
+
+        for (size_t i = 0; i < n; ++i)
+            m_txBuf[i] = p[i];
+
+        m_txChunkLen = n;
+        m_txCount = n;
+        m_txBaseSN = m_sndNxt;
+        m_txActive = true;
+        m_txPlan.clear();
+        for (size_t off = 0; off < n; off += MSS) {
+            TxRange r;
+            r.offset = off;
+            r.length = std::min(MSS, n - off);
+            m_txPlan.push_back(r);
+        }
+
+        if (m_reorder && m_txPlan.size() > 1) {
+            // Перемешиваем порядок сегментов сообщения, но отправляем
+            // по-прежнему строго по одному in-flight.
+            std::vector<TxRange> original = m_txPlan;
+            do {
+                std::shuffle(m_txPlan.begin(), m_txPlan.end(), m_rng);
+            } while (m_txPlan.size() > 1 &&
+                     m_txPlan[0].offset == original[0].offset &&
+                     m_txPlan[1].offset == original[1].offset);
         }
 
         pump();
@@ -185,23 +226,11 @@ namespace tcp {
         if (m_inFlight)
             return;                     // маятник: ждём сегмент от другой стороны
 
-        if (m_txCount > 0) {
-            const size_t n = std::min(MSS, m_txCount);
-            Segment d;
-            d.flags = ACK;
-            d.sn = m_sndNxt;
-            d.an = m_rcvNxt;
-            d.data.resize(n);
-            for (size_t i = 0; i < n; ++i) {
-                d.data[i] = m_txBuf[m_txHead];
-                m_txHead = (m_txHead + 1) % TCP_BUFFER_SIZE;
-                --m_txCount;
-            }
-            emitTracked(d);
-            return;                     // следующий сегмент — только после ответа пира
-        }
-
         if (m_closeRequested && !m_finSent && m_peerDataReceived && m_unacked.empty()) {
+            // Закрытие важнее незавершённого плана: не шлём данные после FIN.
+            m_txActive = false;
+            m_txPlan.clear();
+            m_txCount = 0;
             Segment f;
             f.flags = FIN | ACK;
             f.sn = m_sndNxt;
@@ -209,6 +238,26 @@ namespace tcp {
             m_finSent = true;
             setState(m_state == State::Established ? State::FinWait1 : State::LastAck);
             emitTracked(f);
+            return;
+        }
+
+        if (m_txActive) {
+            if (m_txPlan.empty() || !m_hasTurn)
+                return;
+            // Отправляем ровно один сегмент из буфера (в перемешанном порядке)
+            // и ждём ответный data-сегмент пира. Ход передаётся пиру.
+            const TxRange r = m_txPlan.front();
+            m_txPlan.erase(m_txPlan.begin());
+            Segment d;
+            d.flags = ACK;
+            d.sn = static_cast<uint8_t>(m_txBaseSN + r.offset);
+            d.an = m_rcvNxt;
+            d.data.assign(m_txBuf.begin() + static_cast<std::ptrdiff_t>(r.offset),
+                          m_txBuf.begin() + static_cast<std::ptrdiff_t>(r.offset + r.length));
+            m_txCount = (m_txCount > r.length) ? (m_txCount - r.length) : 0;
+            m_hasTurn = false;
+            emitTracked(d);
+            return;
         }
     }
 
@@ -231,7 +280,9 @@ namespace tcp {
                     m_unacked.clear();
                     m_peerIsn = s.sn;
                     m_rcvNxt = s.sn;
-                    sendAck();                 // пустой ACK для SYN разрешён
+                    m_hasTurn = true;            // активная сторона шлёт первой
+                    // Отдельный ACK рукопожатия; data-сегмент уйдёт следом.
+                    sendAck();
                     setState(State::Established);
                     pump();
                     return;
@@ -241,6 +292,8 @@ namespace tcp {
                     // SYN не расходует SN, поэтому SYN|ACK содержит тот же SN.
                     m_peerIsn = s.sn;
                     m_rcvNxt = s.sn;
+                    // Ход отдаём стороне с большим ISN, чтобы обе согласились.
+                    m_hasTurn = m_sndUna > s.sn;
                     Segment r;
                     r.flags = SYN | ACK;
                     r.sn = m_sndUna;
@@ -298,8 +351,26 @@ namespace tcp {
         if (!m_inFlight)
             return;
 
-        // Получен ответный сегмент от другой стороны.
-        m_peerDataReceived = true;
+        if (m_txActive)
+        {
+            // Маятник с 1 in-flight: полученный сегмент пира подтверждает
+            // отправленный сегмент. При перемешанном порядке AN может быть
+            // ещё старым (сегмент пришёл вне очереди) — просто двигаемся дальше.
+            m_dupAcks = 0;
+            m_retries = 0;
+            m_lossPending = false;
+            m_unacked.clear();
+            m_inFlight = false;
+            if (m_txPlan.empty() && m_txCount == 0)
+            {
+                m_sndNxt = static_cast<uint8_t>(m_txBaseSN + m_txChunkLen);
+                m_sndUna = m_sndNxt;
+                m_txActive = false;
+                m_txChunkLen = 0;
+                onAllAcked();
+            }
+            return;
+        }
 
         const uint8_t outstanding = static_cast<uint8_t>(m_sndNxt - m_sndUna);
         const uint8_t acked = static_cast<uint8_t>(s.an - m_sndUna);
@@ -313,6 +384,7 @@ namespace tcp {
                 m_sndUna = m_sndNxt;
                 m_dupAcks = 0;
                 m_retries = 0;
+                m_lossPending = false;
                 m_unacked.clear();
                 m_inFlight = false;
                 onAllAcked();
@@ -348,6 +420,7 @@ namespace tcp {
             m_retries = 0;
             if (m_sndUna == m_sndNxt)
             {
+                m_lossPending = false;
                 m_unacked.clear();
                 m_inFlight = false;
                 onAllAcked();
@@ -399,7 +472,30 @@ namespace tcp {
         if (s.data.empty() && !hasFin)
             return;
 
-        auto deliver = [&](const std::vector<uint8_t> &data)
+        auto seenByte = [&](uint8_t sn) -> bool
+        {
+            return (m_rxSeen[sn >> 6] >> (sn & 63)) & 1ULL;
+        };
+        auto markByte = [&](uint8_t sn)
+        {
+            m_rxSeen[sn >> 6] |= (1ULL << (sn & 63));
+        };
+        auto isSeen = [&](uint8_t sn, size_t len) -> bool
+        {
+            if (len == 0)
+                return false;
+            for (size_t i = 0; i < len; ++i)
+                if (!seenByte(static_cast<uint8_t>(sn + i)))
+                    return false;
+            return true;
+        };
+        auto markSeen = [&](uint8_t sn, size_t len)
+        {
+            for (size_t i = 0; i < len; ++i)
+                markByte(static_cast<uint8_t>(sn + i));
+        };
+
+        auto deliver = [&](const std::vector<uint8_t> &data, uint8_t sn)
         {
             if (data.empty())
                 return;
@@ -408,6 +504,7 @@ namespace tcp {
             for (uint8_t byte : data)
                 m_rxBuf[m_rxCount++] = byte;
 
+            markSeen(sn, data.size());
             // SN продвигается на число байт данных.
             m_rcvNxt = static_cast<uint8_t>(m_rcvNxt + data.size());
             m_peerDataReceived = true;
@@ -418,37 +515,51 @@ namespace tcp {
 
         auto applyFin = [&]()
         {
-            m_peerDataReceived = true; // получен сегмент от пира
-            sendAck();                 // пустой ACK для FIN разрешён
+            m_peerDataReceived = true; // получен FIN от пира
             if (m_peerFinReceived)
             {
-                if (m_state == State::TimeWait)
+                // Повторный FIN: подтверждаем только в TIME_WAIT.
+                if (hasFin && m_state == State::TimeWait)
+                {
+                    sendAck();
                     enterTimeWait();
+                }
                 return;
             }
             m_peerFinReceived = true;
             switch (m_state)
             {
-            case State::Established: setState(State::CloseWait); break;
-            case State::FinWait2:    enterTimeWait();            break;
-            case State::TimeWait:    enterTimeWait();            break;
+            case State::Established:
+                // ACK уйдёт в FIN|ACK, который отправит close().
+                setState(State::CloseWait);
+                break;
+            case State::FinWait2:
+                sendAck();                 // финальный ACK для FIN пира
+                enterTimeWait();
+                break;
+            case State::TimeWait:
+                sendAck();
+                enterTimeWait();
+                break;
             default: break;
             }
         };
 
         if (m_peerFinReceived)
         {
-            // Повторный FIN: пустой ACK для FIN разрешён.
+            // Повторный FIN после закрытия: без пустых ACK на data.
             if (hasFin)
                 applyFin();
-            else
-                sendAck();
             return;
         }
 
+        // Получен data-сегмент пира — ход переходит к этой стороне.
+        if (!s.data.empty())
+            m_hasTurn = true;
+
         if (s.sn == m_rcvNxt)
         {
-            deliver(s.data);
+            deliver(s.data, s.sn);
             if (hasFin)
             {
                 applyFin();
@@ -465,7 +576,7 @@ namespace tcp {
                         continue;
                     Segment seg = *it;
                     m_ooo.erase(it);
-                    deliver(seg.data);
+                    deliver(seg.data, seg.sn);
                     if (seg.flags & FIN)
                     {
                         applyFin();
@@ -477,15 +588,18 @@ namespace tcp {
                 if (!progressed)
                     break;
             }
-            // Маятник: ответный сегмент для приёма данных (кумулятивный ACK).
-            sendAck();
+            // Маятник: пустой ACK не отправляем — подтверждение придёт
+            // в следующем data-сегменте этой стороны.
             return;
         }
 
-        // Внеочередной/дублирующий data-сегмент: буферизуем при необходимости
-        // и отвечаем текущим ожидаемым AN, чтобы отправитель получил ответ.
-        const uint8_t dist = static_cast<uint8_t>(s.sn - m_rcvNxt);
-        if (dist > 0 && dist < 128)
+        // Дубликат уже принятого сегмента отбрасываем (без пустого ACK).
+        if (isSeen(s.sn, s.data.size()))
+            return;
+
+        // Внеочередной data-сегмент (перемешивание): буферизуем до закрытия
+        // пропуска и не отправляем пустой ACK.
+        if (!s.data.empty())
         {
             bool exists = false;
             for (const Segment &o : m_ooo)
@@ -498,9 +612,9 @@ namespace tcp {
                 o.flags = static_cast<uint8_t>(s.flags & FIN);
                 o.data = s.data;
                 m_ooo.push_back(std::move(o));
+                markSeen(s.sn, s.data.size());
             }
         }
-        sendAck();
     }
 
     void Connection::tick()
@@ -519,15 +633,11 @@ namespace tcp {
             return;
         }
 
-        if (m_inFlight && now >= m_deadline)
+        // RTO: переотправляем только потерянный сегмент по истечении таймаута.
+        if (m_inFlight && m_lossPending && now >= m_deadline)
         {
-            if (++m_retries > MAX_RETRIES)
-            {
-                fail();
-                return;
-            }
-            m_dupAcks = 0;
-            // RTO: повторяем все неподтверждённые сегменты сообщения.
+            m_lossPending = false;
+            m_retries = 0;
             for (const Segment &orig : m_unacked)
             {
                 Segment seg = orig;
@@ -535,7 +645,6 @@ namespace tcp {
                     seg.an = m_rcvNxt;
                 transmit(seg);
             }
-            armTimer();
         }
     }
 

@@ -45,7 +45,9 @@ namespace tcp
         void close();                               // отложенный FIN (после опустошения буфера)
         void abort();                               // сброс без FIN (выключение TCP/закрытие порта)
         void onSegment(const Segment &s);           // разобранный входящий кадр
+        void onLinkLoss();                          // кадр потерян: запустить RTO
         void tick();                                // таймеры; вызывать часто
+        void setReorder(bool enabled) { m_reorder = enabled; } // перемешивать порядок сегментов
 
         std::function<void(const Segment &)>          onOutgoing;  // формирование кадра
         std::function<void(const uint8_t *, size_t)>  onDeliver;   // данные по порядку -> окно вывода
@@ -54,9 +56,10 @@ namespace tcp
         std::function<void(const Segment &, bool tx)> onLog;       // каждый сегмент (tx=true - отправлен)
 
         State state() const { return m_state; }
+        bool initiated() const { return m_initiated; } // активное открытие (connect)
 
         // Все данные буфера передачи отправлены и подтверждены.
-        bool txIdle() const { return m_txCount == 0 && !m_inFlight; }
+        bool txIdle() const { return m_txCount == 0 && !m_inFlight && !m_txActive; }
         size_t txFree() const { return TCP_BUFFER_SIZE - m_txCount; }
 
     private:
@@ -82,13 +85,23 @@ namespace tcp
         uint8_t m_rcvNxt = 0;   // следующий ожидаемый
         uint8_t m_peerIsn = 0;  // ISN последнего принятого SYN
 
-        std::array<uint8_t, TCP_BUFFER_SIZE> m_txBuf{}; // буфер передачи
-        size_t m_txHead = 0;
-        size_t m_txTail = 0;
-        size_t m_txCount = 0;
+        struct TxRange
+        {
+            size_t offset = 0;
+            size_t length = 0;
+        };
+
+        std::array<uint8_t, TCP_BUFFER_SIZE> m_txBuf{}; // линейный буфер текущего куска
+        size_t m_txCount = 0;               // ещё не отправлено байт
+        size_t m_txChunkLen = 0;
+        uint8_t m_txBaseSN = 0;
+        bool m_txActive = false;
+        bool m_reorder = false;
+        std::vector<TxRange> m_txPlan;      // очередь сегментов (перемешанная)
 
         std::array<uint8_t, TCP_BUFFER_SIZE> m_rxBuf{}; // буфер приёма
         size_t m_rxCount = 0;
+        std::array<uint64_t, 4> m_rxSeen{}; // какие SN уже приняты/буферизованы
 
         bool    m_inFlight = false;
         std::vector<Segment> m_unacked;    // отправленные, но не подтверждённые сегменты
@@ -101,7 +114,10 @@ namespace tcp
         bool m_closeRequested = false;
         bool m_finSent = false;
         bool m_peerFinReceived = false;
-        bool m_peerDataReceived = false;   // получен сегмент/подтверждение от пира в фазе данных
+        bool m_peerDataReceived = false;   // получены data/FIN от пира
+        bool m_initiated = false;          // соединение открыто через connect()
+        bool m_lossPending = false;        // текущий сегмент потерян, ждём RTO
+        bool m_hasTurn = false;            // маятник: этому узлу сейчас можно слать data
 
         std::mt19937 m_rng;
     };

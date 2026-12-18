@@ -108,6 +108,8 @@ namespace
 
     // Кадр, ожидающий вывода в окно «Состояние».
     std::deque<frame::FrameView> g_pendingViews;
+    bool g_linkLost = false;
+    bool g_tcpPeerMessageComplete = false;
 
     COLORREF g_stateColor = RGB(0, 0, 0);
     COLORREF g_starsColor = RGB(128, 128, 128);
@@ -685,9 +687,10 @@ static void SendTcpSegment(const tcp::Segment& segment)
         job.hasView = true;
     }
 
-    if (g_linkEnabled) {
+    if (g_linkEnabled && !segment.data.empty()) {
         // Эмулятор хранит только байты, поэтому кадр показываем сразу,
-        // а не после задержки/потери.
+        // а не после задержки/потери. Служебные сегменты (SYN/ACK/FIN)
+        // идут напрямую, чтобы закрытие соединения было надёжным.
         if (job.hasView) {
             g_pendingViews.push_back(std::move(job.view));
             job.hasView = false;
@@ -711,8 +714,14 @@ static void PumpTcpApp()
     const tcp::State state = g_tcp.state();
 
     if (g_tcpChunks.empty()) {
-        if (state == tcp::State::Closed)
+        if (state == tcp::State::Closed) {
             g_tcp.listen();
+        } else if (state == tcp::State::Established &&
+                   g_tcp.initiated() && g_tcp.txIdle() &&
+                   g_tcpPeerMessageComplete) {
+            // Активная сторона получила полное сообщение получателя.
+            g_tcp.close();
+        }
         return;
     }
 
@@ -743,11 +752,21 @@ static void PumpTcpApp()
     }
 
     if (g_tcp.txIdle()) {
-        g_tcpChunks.pop_front();
+        // Текущая часть сообщения (буфер) подтверждена ответным data-сегментом.
+        if (!g_tcpChunks.empty())
+            g_tcpChunks.pop_front();
         g_tcpChunkLoaded = false;
-        // Закрываем текущее соединение. Если остались куски,
-        // после Closed будет открыто новое соединение.
-        g_tcp.close();
+
+        // Переподключение между частями длинного сообщения: если остались
+        // ещё куски, закрываем соединение и откроем новое для следующего.
+        // Если кусков больше нет — активная сторона закрывается только после
+        // получения полного сообщения пира (окончание '\r'), чтобы не оборвать
+        // его длинный ответ; пассивная ждёт FIN пира.
+        if (!g_tcpChunks.empty()) {
+            g_tcp.close();
+        } else if (g_tcp.initiated() && g_tcpPeerMessageComplete) {
+            g_tcp.close();
+        }
     }
 }
 
@@ -914,6 +933,10 @@ static void EngineTick()
                 job.config.chunkBytes = std::max(1, std::min(16,
                     static_cast<int>(g_currentBaud / 1000)));
                 g_txQueue.push_back(std::move(job));
+            }
+            if (g_linkLost) {
+                g_linkLost = false;
+                g_tcp.onLinkLoss();
             }
         }
     }
@@ -1132,6 +1155,7 @@ static LRESULT CALLBACK ControlWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
                 if (g_tcpEnabled)
                     g_tcp.listen();
                 g_link.config.enabled = g_tcpEnabled && g_linkEnabled;
+                g_tcp.setReorder(g_tcpEnabled && g_linkEnabled);
 
                 // Номер порта и скорость выбираются один раз при инициализации.
                 EnableWindow(g_comboPort, FALSE);
@@ -1167,6 +1191,7 @@ static LRESULT CALLBACK ControlWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
                 g_tcpChunks.clear();
                 g_tcpChunkLoaded = false;
                 g_link.config.enabled = g_linkEnabled;
+                g_tcp.setReorder(g_linkEnabled);
                 if (g_statusTcpLog)
                     SetWindowTextW(g_statusTcpLog, L"");
                 if (g_portSelected)
@@ -1180,6 +1205,7 @@ static LRESULT CALLBACK ControlWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
                 g_tcpChunkLoaded = false;
                 g_link.clear();
                 g_link.config.enabled = false;
+                g_tcp.setReorder(false);
                 g_txQueue.clear();
                 if (g_session.running())
                     g_session.cancel();
@@ -1194,6 +1220,7 @@ static LRESULT CALLBACK ControlWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
         if (ctl == g_checkLink && code == BN_CLICKED) {
             g_linkEnabled = SendMessageW(g_checkLink, BM_GETCHECK, 0, 0) == BST_CHECKED;
             g_link.config.enabled = g_tcpEnabled && g_linkEnabled;
+            g_tcp.setReorder(g_tcpEnabled && g_linkEnabled);
             if (!g_linkEnabled)
                 g_link.clear();
             UpdateTcpControls();
@@ -1530,10 +1557,14 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow)
         };
     g_tcp.onDeliver = [](const uint8_t *data, size_t size) {
         AppendTcpData(data, size);
+        for (size_t i = 0; i < size; ++i)
+            if (data[i] == '\r')
+                g_tcpPeerMessageComplete = true;
         };
     g_tcp.onError = []() {
         // Аварийный обрыв (исчерпаны повторы, сброс пиром, FIN_WAIT_2):
-        // текущий кусок не потерян и будет передан заново в новом соединении.
+        // не переподключаемся бесконечно с тем же куском.
+        g_tcpChunks.clear();
         g_tcpChunkLoaded = false;
         };
 
@@ -1543,6 +1574,10 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow)
 
         if (!g_tcpEnabled)
             return;
+
+        if (state == tcp::State::Closed || state == tcp::State::Listen ||
+            state == tcp::State::SynSent || state == tcp::State::SynRcvd)
+            g_tcpPeerMessageComplete = false;
 
         // Пассивная сторона получила FIN: завершаем свою сторону,
         // чтобы автоматически вернуться в LISTEN.
@@ -1564,6 +1599,10 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow)
     g_tcp.onLog = [](const tcp::Segment& segment, bool tx) {
         if (tx)
             AppendTcpLog(tcp::format(segment));
+        };
+    g_link.onTaggedEvent = [](linkemu::Event event, size_t, linkemu::Tag) {
+        if (event == linkemu::Event::Lost)
+            g_linkLost = true;
         };
     int x = 40;
     const DWORD WindowStyle = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
