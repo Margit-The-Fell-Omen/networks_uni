@@ -530,7 +530,9 @@ namespace tcp {
             switch (m_state)
             {
             case State::Established:
-                // ACK уйдёт в FIN|ACK, который отправит close().
+                // Четырёхстороннее закрытие: ACK на FIN, затем close()
+                // отправит встречный FIN из CLOSE_WAIT (LAST_ACK).
+                sendAck();
                 setState(State::CloseWait);
                 break;
             case State::FinWait2:

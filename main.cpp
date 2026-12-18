@@ -1401,8 +1401,10 @@ static LRESULT CALLBACK StatusWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
         GetClientRect(hwnd, &rc);
 
         g_statusTx = CreateLabel(hwnd, L"Передано байт: 0", 16, 4, 300, 18);
-        g_statusTcpState = CreateLabel(hwnd, L"TCP: выключен", 310, 4,
-            std::max<LONG>(90, rc.right - 326), 18);
+        // Правее подписи «Передано байт: …» (ширина 300 от x=16),
+        // иначе её фон перекрывает первую букву «T» в «TCP:».
+        g_statusTcpState = CreateLabel(hwnd, L"TCP: выключен", 330, 4,
+            std::max<LONG>(90, rc.right - 346), 18);
 
         g_statusStarsTitle = CreateLabel(hwnd, L"Коллизии последнего кадра:",
             16, 24, 230, 18);
