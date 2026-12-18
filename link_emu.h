@@ -2,48 +2,26 @@
 
 #include <chrono>
 #include <cstdint>
-#include <deque>
 #include <random>
 #include <vector>
 
 namespace linkemu {
 
-    constexpr int LOSS_PERCENT    = 10;
+    constexpr int LOSS_PERCENT = 10;
     constexpr int REORDER_PERCENT = 40;
-    constexpr int HOLD_MS         = 30;
+    constexpr int HOLD_MS = 30;
 
-    struct Config
-    {
-        bool enabled = false;
-        int lossPercent = LOSS_PERCENT;
-        int reorderPercent = REORDER_PERCENT;
-        int holdMs = HOLD_MS;
-    };
-
-    class Emulator
-    {
+    class Emulator {
     public:
-        Emulator();
-
-        Config config;
+        struct Config { bool enabled = false; } config;
 
         void push(std::vector<uint8_t> bytes);
         bool pop(std::vector<uint8_t> &out);
-        void clear();
+        void clear() { m_held.clear(); m_ready.clear(); }
 
     private:
-        struct Held
-        {
-            std::vector<uint8_t> bytes;
-            std::chrono::steady_clock::time_point at;
-        };
-
-        void release();
-        bool roll(int percent);
-        int randomInt(int min, int max);
-
-        std::deque<Held> m_held;
-        std::deque<std::vector<uint8_t>> m_ready;
-        std::mt19937 m_rng;
+        std::mt19937 m_rng{ static_cast<unsigned>(std::random_device{}()) };
+        std::vector<std::vector<uint8_t>> m_held, m_ready;
+        std::chrono::steady_clock::time_point m_until{};
     };
 }
