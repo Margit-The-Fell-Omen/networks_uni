@@ -86,7 +86,7 @@ namespace tcp {
         if (!m_inFlight)
             return;
         if (m_lastSent.flags & ACK)
-            m_lastSent.an = m_rcvNxt ;
+            m_lastSent.an = m_rcvNxt;
         armTimer();
         transmit(m_lastSent);
     }
@@ -207,76 +207,69 @@ namespace tcp {
 
     void Connection::onSegment(const Segment &s) {
         if (onLog)
-            onLog(s,false);
+            onLog(s, false);
+
+        const bool syn = (s.flags & SYN) != 0;
+        const bool ack = (s.flags & ACK) != 0;
+        auto restart = [&] {
+            if (onError)
+                onError();
+            reset();
+            acceptSyn(s);
+        };
+        auto replySynAck = [&](uint8_t sn) {
+            Segment r;
+            r.flags = SYN | ACK;
+            r.sn = sn;
+            r.an = m_rcvNxt;
+            setState(State::SynRcvd);
+            emitTracked(r);
+        };
+
         switch (m_state) {
-            case State::Closed:
+        case State::Closed:
+            return;
+        case State::Listen:
+            if (syn && !ack)
+                acceptSyn(s);
+            return;
+        case State::SynSent:
+            if (syn && ack && s.an == m_sndNxt) {
+                m_sndUna = s.an;
+                m_inFlight = false;
+                m_peerIsn = s.sn;
+                m_rcvNxt = s.sn;
+                sendAck();
+                setState(State::Established);
+                pump();
+            } else if (syn && !ack) {
+                m_peerIsn = s.sn;
+                m_rcvNxt = s.sn;
+                replySynAck(m_sndUna);
+            }
+            return;
+        case State::SynRcvd:
+            if (syn && !ack) {
+                if (s.sn == m_peerIsn)
+                    retransmit();
+                else
+                    restart();
                 return;
-
-            case State::Listen:
-                if ((s.flags & SYN) && !(s.flags & ACK))
-                    acceptSyn(s);
-                return;
-
-            case State::SynSent:
-                if ((s.flags & SYN) && (s.flags & ACK) && s.an == m_sndNxt) {
-                    m_sndUna = s.an;
-                    m_inFlight = false;
-                    m_peerIsn = s.sn;
-                    m_rcvNxt = s.sn;
+            }
+            break;
+        default:
+            if (syn) {
+                if (ack)
                     sendAck();
-                    setState(State::Established);
-                    pump();
-                    return;
-                }
-                if ((s.flags & SYN) && !(s.flags & ACK)) {
-                    // Одновременное открытие: оба отправили SYN.
-                    // SYN не расходует SN, поэтому SYN|ACK содержит тот же SN.
-                    m_peerIsn = s.sn;
-                    m_rcvNxt = s.sn;
-                    Segment r;
-                    r.flags = SYN | ACK;
-                    r.sn = m_sndUna;
-                    r.an = m_rcvNxt;
-                    setState(State::SynRcvd);
-                    emitTracked(r);
-                }
+                else
+                    restart();
                 return;
-
-            case State::SynRcvd:
-                if ((s.flags & SYN) && !(s.flags & ACK)) {
-                    if (s.sn == m_peerIsn) {
-                        retransmit();       // дубликат того же SYN
-                    } else {
-                        // Пир перезапустил соединение с новым SYN
-                        if (onError)
-                            onError();
-                        reset();
-                        acceptSyn(s);
-                    }
-                    return;
-                }
-                break;
-
-            default:
-                if (s.flags & SYN) {
-                    if (s.flags & ACK) {
-                        sendAck();
-                    } else {
-                        // Новый SYN от перезапустившегося пира: сбрасываем
-                        // старое соединение и принимаем как пассивное открытие.
-                        if (onError)
-                            onError();
-                        reset();
-                        acceptSyn(s);
-                    }
-                    return;
-                }
-                break;
+            }
+            break;
         }
 
-        if (s.flags & ACK)
+        if (ack)
             handleAck(s);
-
         if (m_state == State::Closed || m_state == State::Listen ||
             m_state == State::SynSent || m_state == State::SynRcvd)
             return;
@@ -289,49 +282,36 @@ namespace tcp {
     {
         if (!m_inFlight)
             return;
-
-        // В режиме stop-and-wait единственный отправленный сегмент
-        // подтверждается только целиком: s.an == m_sndNxt.
-        if (s.an == m_sndNxt)
-        {
+        if (s.an == m_sndNxt) {
             m_sndUna = m_sndNxt;
             m_dupAcks = 0;
             m_retries = 0;
             m_inFlight = false;
             onAllAcked();
+            return;
         }
-        else if (s.an == m_sndUna && s.data.empty() && !(s.flags & (SYN | FIN)))
-        {
-            if (++m_dupAcks >= DUP_ACK_LIMIT)
-            {
-                m_dupAcks = 0;
-                if (++m_retries > MAX_RETRIES)
-                    fail();
-                else
-                    retransmit();
-            }
-        }
+        if (s.an != m_sndUna || !s.data.empty() || (s.flags & (SYN | FIN)))
+            return;
+        if (++m_dupAcks < DUP_ACK_LIMIT)
+            return;
+        m_dupAcks = 0;
+        if (++m_retries > MAX_RETRIES)
+            fail();
+        else
+            retransmit();
     }
 
     void Connection::onAllAcked()
     {
-        switch (m_state)
-        {
-        case State::SynRcvd:
+        if (m_state == State::SynRcvd)
             setState(State::Established);
-            break;
-        case State::FinWait1:
+        else if (m_state == State::FinWait1) {
             if (m_peerFinReceived)
                 enterTimeWait();
             else
                 enterFinWait2();
-            break;
-        case State::LastAck:
+        } else if (m_state == State::LastAck)
             setState(State::Closed);
-            break;
-        default:
-            break;
-        }
     }
 
     void Connection::handleData(const Segment &s)
@@ -384,28 +364,17 @@ namespace tcp {
     void Connection::tick()
     {
         const auto now = std::chrono::steady_clock::now();
-
-        if (m_state == State::TimeWait && now >= m_twDeadline)
-        {
+        if (m_state == State::TimeWait && now >= m_twDeadline) {
             setState(State::Closed);
-            return;
-        }
-
-        if (m_state == State::FinWait2 && now >= m_finWait2Deadline)
-        {
+        } else if (m_state == State::FinWait2 && now >= m_finWait2Deadline) {
             fail();
-            return;
-        }
-
-        if (m_inFlight && now >= m_deadline)
-        {
-            if (++m_retries > MAX_RETRIES)
-            {
+        } else if (m_inFlight && now >= m_deadline) {
+            if (++m_retries > MAX_RETRIES) {
                 fail();
-                return;
+            } else {
+                m_dupAcks = 0;
+                retransmit();
             }
-            m_dupAcks = 0;
-            retransmit();
         }
     }
 
