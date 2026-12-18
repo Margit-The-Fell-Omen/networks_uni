@@ -46,7 +46,6 @@ namespace tcp {
         m_closeRequested = false;
         m_finSent =false;
         m_peerFinReceived = false;
-        m_canStartMessage = false;
         m_peerDataReceived = false;
 
         const uint8_t isn = static_cast<uint8_t>(std::uniform_int_distribution<int>(0,255)(m_rng));
@@ -137,7 +136,6 @@ namespace tcp {
 
     void Connection::connect() {
         reset();
-        m_canStartMessage = true;      // активная сторона шлёт data первой
         setState(State::SynSent);
 
         Segment syn;
@@ -184,26 +182,23 @@ namespace tcp {
     void Connection::pump() {
         if (m_state != State::Established && m_state != State::CloseWait)
             return;
+        if (m_inFlight)
+            return;                     // маятник: ждём сегмент от другой стороны
 
         if (m_txCount > 0) {
-            if (!m_canStartMessage)
-                return;                // между сообщениями ждём data от другой стороны
-            while (m_txCount > 0) {
-                const size_t n = std::min(MSS, m_txCount);
-                Segment d;
-                d.flags = ACK;
-                d.sn = m_sndNxt;
-                d.an = m_rcvNxt;
-                d.data.resize(n);
-                for (size_t i = 0; i < n; ++i) {
-                    d.data[i] = m_txBuf[m_txHead];
-                    m_txHead = (m_txHead + 1) % TCP_BUFFER_SIZE;
-                    --m_txCount;
-                }
-                emitTracked(d);
+            const size_t n = std::min(MSS, m_txCount);
+            Segment d;
+            d.flags = ACK;
+            d.sn = m_sndNxt;
+            d.an = m_rcvNxt;
+            d.data.resize(n);
+            for (size_t i = 0; i < n; ++i) {
+                d.data[i] = m_txBuf[m_txHead];
+                m_txHead = (m_txHead + 1) % TCP_BUFFER_SIZE;
+                --m_txCount;
             }
-            m_canStartMessage = false; // сообщение отправлено целиком, ждём data от пира
-            return;
+            emitTracked(d);
+            return;                     // следующий сегмент — только после ответа пира
         }
 
         if (m_closeRequested && !m_finSent && m_peerDataReceived && m_unacked.empty()) {
@@ -302,6 +297,9 @@ namespace tcp {
     {
         if (!m_inFlight)
             return;
+
+        // Получен ответный сегмент от другой стороны.
+        m_peerDataReceived = true;
 
         const uint8_t outstanding = static_cast<uint8_t>(m_sndNxt - m_sndUna);
         const uint8_t acked = static_cast<uint8_t>(s.an - m_sndUna);
@@ -413,7 +411,6 @@ namespace tcp {
             // SN продвигается на число байт данных.
             m_rcvNxt = static_cast<uint8_t>(m_rcvNxt + data.size());
             m_peerDataReceived = true;
-            m_canStartMessage = true;  // можно отправлять следующее сообщение
             if (onDeliver && m_rxCount > 0)
                 onDeliver(m_rxBuf.data(), m_rxCount);
             m_rxCount = 0;
@@ -421,6 +418,7 @@ namespace tcp {
 
         auto applyFin = [&]()
         {
+            m_peerDataReceived = true; // получен сегмент от пира
             sendAck();                 // пустой ACK для FIN разрешён
             if (m_peerFinReceived)
             {
@@ -443,6 +441,8 @@ namespace tcp {
             // Повторный FIN: пустой ACK для FIN разрешён.
             if (hasFin)
                 applyFin();
+            else
+                sendAck();
             return;
         }
 
@@ -477,10 +477,13 @@ namespace tcp {
                 if (!progressed)
                     break;
             }
+            // Маятник: ответный сегмент для приёма данных (кумулятивный ACK).
+            sendAck();
             return;
         }
 
-        // Внеочередной data-сегмент: буферизуем, пустой ACK не отправляем.
+        // Внеочередной/дублирующий data-сегмент: буферизуем при необходимости
+        // и отвечаем текущим ожидаемым AN, чтобы отправитель получил ответ.
         const uint8_t dist = static_cast<uint8_t>(s.sn - m_rcvNxt);
         if (dist > 0 && dist < 128)
         {
@@ -497,7 +500,7 @@ namespace tcp {
                 m_ooo.push_back(std::move(o));
             }
         }
-        // Дубликат/старый data-сегмент отбрасываем без пустого ACK.
+        sendAck();
     }
 
     void Connection::tick()

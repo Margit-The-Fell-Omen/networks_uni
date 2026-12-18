@@ -64,7 +64,7 @@ namespace tcp
         void setState(State s);
         void transmit(const Segment &s);            // лог + onOutgoing
         void emitTracked(Segment s);                // занимает номера: запомнить, запустить таймер
-        void sendAck();                             // пустой ACK только для SYN/FIN
+        void sendAck();                             // ответный ACK-сегмент (подтверждение)
         void retransmit();
         void armTimer();
         void pump();                                // отправить следующее (данные или FIN)
@@ -101,8 +101,7 @@ namespace tcp
         bool m_closeRequested = false;
         bool m_finSent = false;
         bool m_peerFinReceived = false;
-        bool m_canStartMessage = false;    // можно начать новое сообщение (data)
-        bool m_peerDataReceived = false;   // уже получали data-сегмент от пира
+        bool m_peerDataReceived = false;   // получен сегмент/подтверждение от пира в фазе данных
 
         std::mt19937 m_rng;
     };
