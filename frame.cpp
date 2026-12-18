@@ -398,8 +398,12 @@ namespace frame {
     static void buildStuffedRow(const Frame &f, const StuffResult &s, long markBit,
                                 std::wstring &outText, std::vector<bool> &outMask) {
         size_t dataBits = f.data.size() * 8;
-        const size_t starts[4] = { 0, 8, 16, 16 + dataBits };
-        const size_t ends[4] = { 8, 16, 16 + dataBits, 16 + dataBits + FCS_LEN * 8 };
+
+        // serializeBody() добивает данные до MAX_DATA_LEN, поэтому FCS
+        // в стаффленном теле начинается после полного поля данных.
+        const size_t fcsStart = 16 + MAX_DATA_LEN * 8;
+        const size_t starts[4] = { 0, 8, 16, fcsStart };
+        const size_t ends[4] = { 8, 16, 16 + dataBits, fcsStart + FCS_LEN * 8 };
 
         std::vector<std::wstring> groups[4];
         std::vector<std::vector<bool> > masks[4];

@@ -1,3 +1,5 @@
 build/
 *.user
 .idea
+.vs
+.out
