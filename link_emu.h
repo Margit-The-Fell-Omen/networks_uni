@@ -17,7 +17,7 @@ namespace linkemu {
 
         void push(std::vector<uint8_t> bytes);
         bool pop(std::vector<uint8_t> &out);
-        void clear() { m_held.clear(); m_ready.clear(); }
+        void clear();
 
     private:
         std::mt19937 m_rng{ static_cast<unsigned>(std::random_device{}()) };

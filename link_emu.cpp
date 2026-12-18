@@ -37,4 +37,9 @@ namespace linkemu {
         m_ready.erase(m_ready.begin());
         return true;
     }
+
+    void Emulator::clear() {
+        m_held.clear();
+        m_ready.clear();
+    }
 }
