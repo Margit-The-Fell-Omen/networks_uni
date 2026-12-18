@@ -75,6 +75,7 @@ namespace tcp {
 
     void Connection::emitTracked(Segment s) {
         m_unacked.push_back(s);
+        m_sndNxt = static_cast<uint8_t>(m_sndNxt + s.data.size());
         m_inFlight = true;
         m_retries = 0;
         m_dupAcks = 0;
@@ -189,17 +190,6 @@ namespace tcp {
             m_txPlan.push_back(r);
         }
 
-        if (m_reorder && m_txPlan.size() > 1) {
-            // Перемешиваем порядок сегментов сообщения, но отправляем
-            // по-прежнему строго по одному in-flight.
-            std::vector<TxRange> original = m_txPlan;
-            do {
-                std::shuffle(m_txPlan.begin(), m_txPlan.end(), m_rng);
-            } while (m_txPlan.size() > 1 &&
-                     m_txPlan[0].offset == original[0].offset &&
-                     m_txPlan[1].offset == original[1].offset);
-        }
-
         pump();
         return true;
     }
@@ -223,8 +213,6 @@ namespace tcp {
     void Connection::pump() {
         if (m_state != State::Established && m_state != State::CloseWait)
             return;
-        if (m_inFlight)
-            return;                     // маятник: ждём сегмент от другой стороны
 
         if (m_closeRequested && !m_finSent && m_peerDataReceived && m_unacked.empty()) {
             // Закрытие важнее незавершённого плана: не шлём данные после FIN.
@@ -241,11 +229,7 @@ namespace tcp {
             return;
         }
 
-        if (m_txActive) {
-            if (m_txPlan.empty() || !m_hasTurn)
-                return;
-            // Отправляем ровно один сегмент из буфера (в перемешанном порядке)
-            // и ждём ответный data-сегмент пира. Ход передаётся пиру.
+        while (m_txActive && !m_txPlan.empty()) {
             const TxRange r = m_txPlan.front();
             m_txPlan.erase(m_txPlan.begin());
             Segment d;
@@ -255,9 +239,7 @@ namespace tcp {
             d.data.assign(m_txBuf.begin() + static_cast<std::ptrdiff_t>(r.offset),
                           m_txBuf.begin() + static_cast<std::ptrdiff_t>(r.offset + r.length));
             m_txCount = (m_txCount > r.length) ? (m_txCount - r.length) : 0;
-            m_hasTurn = false;
             emitTracked(d);
-            return;
         }
     }
 
@@ -351,27 +333,6 @@ namespace tcp {
         if (!m_inFlight)
             return;
 
-        if (m_txActive)
-        {
-            // Маятник с 1 in-flight: полученный сегмент пира подтверждает
-            // отправленный сегмент. При перемешанном порядке AN может быть
-            // ещё старым (сегмент пришёл вне очереди) — просто двигаемся дальше.
-            m_dupAcks = 0;
-            m_retries = 0;
-            m_lossPending = false;
-            m_unacked.clear();
-            m_inFlight = false;
-            if (m_txPlan.empty() && m_txCount == 0)
-            {
-                m_sndNxt = static_cast<uint8_t>(m_txBaseSN + m_txChunkLen);
-                m_sndUna = m_sndNxt;
-                m_txActive = false;
-                m_txChunkLen = 0;
-                onAllAcked();
-            }
-            return;
-        }
-
         const uint8_t outstanding = static_cast<uint8_t>(m_sndNxt - m_sndUna);
         const uint8_t acked = static_cast<uint8_t>(s.an - m_sndUna);
 
@@ -387,6 +348,11 @@ namespace tcp {
                 m_lossPending = false;
                 m_unacked.clear();
                 m_inFlight = false;
+                if (m_txActive && m_txPlan.empty() && m_txCount == 0)
+                {
+                    m_txActive = false;
+                    m_txChunkLen = 0;
+                }
                 onAllAcked();
             }
             return;
@@ -423,6 +389,11 @@ namespace tcp {
                 m_lossPending = false;
                 m_unacked.clear();
                 m_inFlight = false;
+                if (m_txActive && m_txPlan.empty() && m_txCount == 0)
+                {
+                    m_txActive = false;
+                    m_txChunkLen = 0;
+                }
                 onAllAcked();
             }
             else
@@ -432,8 +403,7 @@ namespace tcp {
         }
         else if (acked == 0 && !(s.flags & (SYN | FIN)))
         {
-            // Дублирующий ACK может прийти и в data-сегменте другой стороны
-            // (пустые ACK для data не отправляются).
+            // Дублирующий ACK: после 3 подряд — Fast Retransmit.
             if (++m_dupAcks >= DUP_ACK_LIMIT)
             {
                 m_dupAcks = 0;
@@ -590,17 +560,20 @@ namespace tcp {
                 if (!progressed)
                     break;
             }
-            // Маятник: пустой ACK не отправляем — подтверждение придёт
-            // в следующем data-сегменте этой стороны.
+            // Подтверждаем принятые данные (кумулятивно).
+            sendAck();
             return;
         }
 
-        // Дубликат уже принятого сегмента отбрасываем (без пустого ACK).
+        // Дубликат уже принятого сегмента: шлём дублирующий ACK.
         if (isSeen(s.sn, s.data.size()))
+        {
+            sendAck();
             return;
+        }
 
-        // Внеочередной data-сегмент (перемешивание): буферизуем до закрытия
-        // пропуска и не отправляем пустой ACK.
+        // Внеочередной data-сегмент: буферизуем до закрытия пропуска
+        // и шлём дублирующий ACK с текущим m_rcvNxt.
         if (!s.data.empty())
         {
             bool exists = false;
@@ -616,6 +589,7 @@ namespace tcp {
                 m_ooo.push_back(std::move(o));
                 markSeen(s.sn, s.data.size());
             }
+            sendAck();
         }
     }
 
@@ -635,18 +609,16 @@ namespace tcp {
             return;
         }
 
-        // RTO: переотправляем только потерянный сегмент по истечении таймаута.
-        if (m_inFlight && m_lossPending && now >= m_deadline)
+        // RTO: переотправляем самый старый неподтверждённый сегмент.
+        if (m_inFlight && !m_unacked.empty() && now >= m_deadline)
         {
-            m_lossPending = false;
-            m_retries = 0;
-            for (const Segment &orig : m_unacked)
+            if (++m_retries > MAX_RETRIES)
             {
-                Segment seg = orig;
-                if (seg.flags & ACK)
-                    seg.an = m_rcvNxt;
-                transmit(seg);
+                fail();
+                return;
             }
+            m_lossPending = false;
+            retransmit();
         }
     }
 
