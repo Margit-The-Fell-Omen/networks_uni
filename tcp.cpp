@@ -339,15 +339,14 @@ namespace tcp {
     {
         if (!m_inFlight || m_unacked.empty())
             return;
+        m_peerDataReceived = true;
 
-        m_peerDataReceived = true;  // получено подтверждение/ответ от пира
+        const uint8_t oldUna = m_sndUna;
+        const uint8_t ackedBytes = static_cast<uint8_t>(s.an - oldUna);
+        const uint8_t outstanding = static_cast<uint8_t>(m_sndNxt - oldUna);
 
-        const bool hasData = std::any_of(m_unacked.begin(), m_unacked.end(),
-            [](const Segment &u) { return !u.data.empty(); });
-
-        // SYN/SYN-ACK/FIN не занимают SN: их подтверждение приходит
-        // с тем же an == m_sndNxt.
-        if (!hasData) {
+        // SYN/SYN-ACK/FIN не занимают SN: подтверждаются тем же an == m_sndNxt.
+        if (outstanding == 0) {
             if (s.an == m_sndNxt) {
                 m_sndUna = m_sndNxt;
                 m_unacked.clear();
@@ -358,46 +357,49 @@ namespace tcp {
             }
             return;
         }
-
-        const uint8_t oldUna = m_sndUna;
-        const uint8_t ackedBytes = static_cast<uint8_t>(s.an - oldUna);
-        const uint8_t outstanding = static_cast<uint8_t>(m_sndNxt - oldUna);
-
         if (ackedBytes == 0) {
-            // Дублирующий ACK для Fast Retransmit: только чистый ACK и только
-            // если сегмент с SN == m_sndUna уже отправлен.
-            if (!s.data.empty() || (s.flags & (SYN | FIN)))
-                return;
-            if (std::none_of(m_unacked.begin(), m_unacked.end(),
-                    [&](const Segment &u) { return !u.data.empty() && u.sn == m_sndUna; })) {
-                m_dupAcks = 0;
-                return;
-            }
-            if (++m_dupAcks >= DUP_ACK_LIMIT && !m_fastRetransmitted) {
-                m_fastRetransmitted = true;
-                if (++m_retries > MAX_RETRIES) fail(); else retransmit();
-            }
+            handleDupAck(s);
             return;
         }
-
         if (ackedBytes > outstanding)
             return;
 
-        // Снимаем подтверждённые байты с неподтверждённых сегментов
-        // (сегменты могли уйти не по порядку).
+        trimAcked(oldUna, ackedBytes);
+        m_sndUna = s.an;
+        m_dupAcks = m_retries = 0;
+        m_fastRetransmitted = false;
+        finishAck();
+    }
+
+    void Connection::handleDupAck(const Segment &s)
+    {
+        if (!s.data.empty() || (s.flags & (SYN | FIN)))
+            return;
+        const bool oldestSent = std::any_of(m_unacked.begin(), m_unacked.end(),
+            [&](const Segment &u) { return !u.data.empty() && u.sn == m_sndUna; });
+        if (!oldestSent) {
+            m_dupAcks = 0;
+            return;
+        }
+        if (++m_dupAcks >= DUP_ACK_LIMIT && !m_fastRetransmitted) {
+            m_fastRetransmitted = true;
+            if (++m_retries > MAX_RETRIES)
+                fail();
+            else
+                retransmit();
+        }
+    }
+
+    void Connection::trimAcked(uint8_t oldUna, uint8_t ackedBytes)
+    {
         for (auto it = m_unacked.begin(); it != m_unacked.end();) {
             Segment &u = *it;
-            if (u.data.empty()) {
-                ++it;
-                continue;
-            }
             const uint8_t startOff = static_cast<uint8_t>(u.sn - oldUna);
-            if (startOff >= ackedBytes) {
+            if (u.data.empty() || startOff >= ackedBytes) {
                 ++it;
                 continue;
             }
-            const uint8_t endOff = static_cast<uint8_t>(startOff + u.data.size());
-            if (endOff <= ackedBytes) {
+            if (static_cast<uint8_t>(startOff + u.data.size()) <= ackedBytes) {
                 it = m_unacked.erase(it);
                 continue;
             }
@@ -407,10 +409,10 @@ namespace tcp {
             u.sn = static_cast<uint8_t>(u.sn + cut);
             ++it;
         }
-        m_sndUna = s.an;
-        m_dupAcks = m_retries = 0;
-        m_fastRetransmitted = false;
+    }
 
+    void Connection::finishAck()
+    {
         if (!m_unacked.empty()) {
             armTimer();
             return;

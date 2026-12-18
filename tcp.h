@@ -81,6 +81,9 @@ namespace tcp
         void armTimer();
         void pump();                                // отправить следующее (данные или FIN)
         void handleAck(const Segment &s);
+        void handleDupAck(const Segment &s);
+        void trimAcked(uint8_t oldUna, uint8_t ackedBytes);
+        void finishAck();
         void handleData(const Segment &s);
         void onAllAcked();
         void enterTimeWait();
